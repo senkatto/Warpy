@@ -47,3 +47,16 @@ No automatic reset heuristic or client source change was introduced on this basi
 Disabling Telegram streaming playback was proposed as a reversible compatibility
 test, with the explicit tradeoff that videos must finish downloading before playback;
 it is not yet a verified remedy for the reported stall.
+
+The user chose to preserve streaming playback, so that setting was not changed.
+They then reported a first-time GIF taking about five seconds to load; its size
+was unknown. No VPN restart was observed during the checked window. A separate
+5,000,000-byte public Telegram APK range download completed through the phone's
+SNKT tunnel in 1.847443 s; the same range completed directly on the VPS in 0.562394 s.
+This is an HTTP hosting-path check, not a measurement of that native GIF transfer.
+
+During a short aggregate Telegram UID traffic-counter capture, the user tried new
+media and confirmed that everything was loading immediately. The frozen-download
+symptom was not reproduced. These aggregate counters cannot identify Telegram's
+internal request or decoder state. No permanent fix, newer verified Telegram
+download-loader patch, client-code change, or server-route change was established.

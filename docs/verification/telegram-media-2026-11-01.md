@@ -31,3 +31,19 @@ changed for this issue. The PC VPN was kept running. Temporary on-device diagnos
 files and local screenshots/UI dumps remain: automatic review rejected the cleanup
 command without giving a reason. Local diagnostic files are in the ignored backup
 directory and are not included in Git.
+
+## Follow-up: automatic recovery feasibility
+
+Tested the hypothesis that core shutdown leaves application TCP streams waiting
+silently. A controlled streaming HTTPS response was active through SNKT when the
+phone VPN was stopped. Curl immediately reported `Recv failure: Connection reset
+by peer` (exit 56), after receiving 120 bytes; the transfer ended at 2.278233 s,
+rather than waiting for its 25 s timeout. SNKT was restarted and an independent
+HTTPS request succeeded. The PC VPN was not changed.
+
+This test does not support adding another connection-close operation to shutdown.
+The healthy proxy check also cannot diagnose an internal Telegram transfer queue.
+No automatic reset heuristic or client source change was introduced on this basis.
+Disabling Telegram streaming playback was proposed as a reversible compatibility
+test, with the explicit tradeoff that videos must finish downloading before playback;
+it is not yet a verified remedy for the reported stall.

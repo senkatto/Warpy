@@ -1,0 +1,33 @@
+# Telegram media investigation — 2026-11-01
+
+Reported on the OnePlus 15 using Warpy SNKT/VLESS. The installed client was the
+production-signed local 1.0.8 handoff update from commit `230614e`; Telegram was
+13.1.1. Telegram's UID was included in the Android VPN, rather than bypassed.
+
+## Observations
+
+- A video download remained around 3 MB of 32.8 MB and made little progress.
+- A separate 5,000,000-byte HTTPS download through the phone's same SNKT tunnel
+  completed in 1.148456 s, approximately 34.8 Mbit/s.
+- The VPS had no failed service units, around 1.9 GiB available RAM, and only
+  50 pages of kernel TCP memory at the sampled instant. WARP had no restarts and
+  remained below its existing 400 MiB cgroup limit.
+- Existing Xray rules sent Telegram directly from the VPS. Direct and WARP TCP/HTTP
+  reachability checks to a Telegram DC both completed quickly. These short checks
+  do not measure authenticated Telegram media throughput.
+- Canceling and resuming only the file download did not resolve the symptom.
+- Temporarily switching only the phone to the server's Hysteria profile did not
+  resolve it either. The phone was then returned to SNKT and its tunnel verified.
+
+## Resolution and limits
+
+The user fully stopped Telegram through Android app settings, reopened it, and
+confirmed that the same video downloaded. This supports a stalled Telegram
+connection or transfer-queue explanation, but does not identify the exact internal
+fault or establish that recurrence is impossible.
+
+No server configuration, client code, public version, or release artifact was
+changed for this issue. The PC VPN was kept running. Temporary on-device diagnostic
+files and local screenshots/UI dumps remain: automatic review rejected the cleanup
+command without giving a reason. Local diagnostic files are in the ignored backup
+directory and are not included in Git.

@@ -833,9 +833,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         lastUpstreamIdentity = identity
         upstreamNetwork = state.network
         if (sameConnection) return
-        updateUpstreamNetwork(state.network)
-        resetCoreNetwork("upstream-changed")
-        closeTunnelConnections("upstream-changed")
+        Log.i(TAG, "Rebuilding VPN session for physical network handoff")
         sessionRuntime().dispatch(
             VpnSessionEvent.UpstreamChanged(available = true),
         )

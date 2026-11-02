@@ -156,3 +156,33 @@ No app source, persistent server configuration, hosting purchase, or additional
 support message was changed or submitted. Mobile VPN recovery remains
 unresolved; the current evidence supports testing a different reachable IPv4
 or ingress route rather than claiming that an app rebuild fixes this path.
+
+## PC outage and external-VPN control at approximately 21:58 MSK
+
+The user reported that all PC profiles had stopped working and connected a
+different VPN. Warpy's core was no longer running. Its readable service log
+contained recovery HTTP 504s and subsequent startup HTTP 503s; the core log
+was not accessible with the current normal permissions and was not obtained
+by changing ACLs or bypassing the service IPC.
+
+SSH through the user's replacement VPN reached the original VPS. Xray and
+Hysteria retained PIDs 1271531 and 1271672. The host had approximately 1.96 GiB
+available RAM, 12 GiB free disk, low load, and successful outbound HTTP 204
+checks both directly and through its WARP proxy. No service restart or server
+configuration change was made.
+
+An isolated installed sing-box process then used the original phone profiles'
+VLESS/Reality and Hysteria/Salamander credentials and TLS settings, with the
+known numeric server IPv4. It created only a local SOCKS listener, not a TUN,
+and followed the user's replacement VPN through the normal system route.
+End-to-end HTTPS returned HTTP 204 through VLESS in 0.61 s and Hysteria2 in
+0.25 s. The same VLESS test explicitly bound to the physical Ethernet path
+failed after 5 s. This is stronger evidence of a direct ingress/path problem
+than a raw local TCP connect alone, which a TUN proxy can acknowledge before
+the actual remote handshake. It verifies the tested protocol parameters and
+basic server forwarding, not every application or routing rule.
+
+The isolated process and its temporary credential-bearing config were removed
+in a finally block. The replacement VPN remained active. A refreshed hosting
+ticket still showed only the automated answer and the user's 18:49 follow-up;
+no engineer response was present. No additional support message was sent.

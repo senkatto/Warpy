@@ -119,3 +119,40 @@ The PC's active VPN and server configuration were left unchanged. Public version
 remains 1.0.8 (25); no GitHub push, release, or public artifact upload was made.
 Diagnostic files and profile QR material are private, ignored local artifacts;
 they must not be included in Git commits or public reports.
+
+## Follow-up after the automated hosting reply
+
+At 18:44 MSK, both Google and Cloudflare DNS-over-HTTPS returned a successful
+A answer for `xui.senkatto.ru`, pointing to the existing IPv4. The earlier DNS
+failure had recovered without a configuration change in this investigation.
+New source-bound home TCP tests to ports 22, 80, 443, 2053, and 8443 still
+timed out, while the same baseline to `1.1.1.1:443` succeeded.
+
+The PC UI and saved profile identify Hysteria2 on UDP 2443. Its saved kill
+switch is disabled. The phone and PC Hysteria authentication and Salamander
+parameters match; no credentials were printed or committed. An isolated
+installed sing-box process, with no TUN and explicit binding to Ethernet and
+its IPv4 address, could not establish a fresh session on UDP 2443 or 22443.
+These probes left the active service and its existing session running.
+
+A temporary UDP 443 redirect to the existing Hysteria listener was also tested
+without restarting either core. During the final bounded test, a capture
+filtered to inbound UDP 443 on the server's public interface saw no packets,
+and the redirect's packet counter remained zero. The isolated client timed
+out. The temporary rule was removed and the original PREROUTING rules were
+verified afterward. These observations do not identify the filtering device
+or establish whether the hosting provider or a client-side provider is
+responsible.
+
+The phone still obtained a direct, Wi-Fi-bound IPv4 HTTP 204 baseline. A
+Wi-Fi-bound connection to the server's IPv6 listener reached TLS, while its
+IPv4 listener timed out. A generic HTTPS request to a Reality listener is not
+an authenticated VPN test; its hostname verification failure must not be
+misreported as a broken Hysteria certificate.
+
+After the temporary test was removed, a request through the PC's existing VPN
+returned HTTP 204 in 0.81 s. Xray and Hysteria retained their original PIDs.
+No app source, persistent server configuration, hosting purchase, or additional
+support message was changed or submitted. Mobile VPN recovery remains
+unresolved; the current evidence supports testing a different reachable IPv4
+or ingress route rather than claiming that an app rebuild fixes this path.

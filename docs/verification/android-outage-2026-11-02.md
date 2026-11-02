@@ -157,7 +157,7 @@ support message was changed or submitted. Mobile VPN recovery remains
 unresolved; the current evidence supports testing a different reachable IPv4
 or ingress route rather than claiming that an app rebuild fixes this path.
 
-## PC outage and external-VPN control at approximately 21:58 MSK
+## PC outage and external-VPN control at approximately 20:58 MSK
 
 The user reported that all PC profiles had stopped working and connected a
 different VPN. Warpy's core was no longer running. Its readable service log
@@ -186,3 +186,100 @@ The isolated process and its temporary credential-bearing config were removed
 in a finally block. The replacement VPN remained active. A refreshed hosting
 ticket still showed only the automated answer and the user's 18:49 follow-up;
 no engineer response was present. No additional support message was sent.
+
+## Cross-network localization, 21:24–21:36 MSK
+
+The investigation was extended to distinguish an unavailable direct path from
+a local app/profile failure and to narrow the point of loss.
+
+### Local and paired server observations
+
+- Windows ICMP tracing used `IcmpSendEcho2Ex` with the physical Ethernet source
+  address, preserving the replacement VPN. Both control traces began at the
+  home router, then traversed the MGTS/MTS network. `1.1.1.1` answered at hop 8;
+  the hosting network's gateway `89.125.86.1` answered at hop 11. In contrast,
+  `89.125.86.185` produced only the home-router reply at hop 1 and timed out
+  through hop 24. Missing intermediate ICMP responses alone do not locate a
+  specific filtering device.
+- A synchronized capture on VPS `eth0` covered TCP 2053/8443, UDP 2443, and
+  ICMP to the server. Test sockets were bound both to the physical source
+  address and to Ethernet using Windows `IP_UNICAST_IF`. The direct control
+  to `1.1.1.1:443` succeeded; direct server TCP tests timed out. Three small UDP
+  test datagrams and the ICMP trace were also sent. The VPS observed zero
+  packets from the home public source, but observed the simultaneous control
+  connection through the replacement VPN. No kernel capture drops were
+  reported. This identifies loss before the VPS's guest network interface.
+- A reverse UDP trace, explicitly bound to server `eth0`, traversed the
+  hosting/transit network and reached MTS AS8359 before replies ceased. This
+  does not prove the return path is faulty: the home CGNAT endpoint need not
+  answer unsolicited probes.
+- The phone was discovered via ADB mDNS again. With Wi-Fi, its VPN, and mobile
+  data all left enabled, an HTTPS request bound to the active mobile data
+  interface returned HTTP 200 from Cloudflare with a cellular source address.
+  The same interface could not establish TCP to the VPS on 8443. Thus the
+  mobile failure was reproduced independently of the home router without
+  interrupting the ADB or VPN connections. Its mobile public prefix maps to
+  MegaFon AS25159; the home public prefix maps to MGTS AS25513 in RIPEstat.
+- Router diagnostics required login. No credentials were guessed and no
+  router settings were changed. The request for manual login became
+  unnecessary after the independent network tests below and was withdrawn
+  in the user-facing update.
+
+### Independent external controls
+
+Globalping selected one probe in each of four networks. TCP checks sent three
+connection attempts per probe to `89.125.86.185:8443`. A second measurement
+reused the exact selected probes to test `1.1.1.1:443`; all control attempts
+succeeded. A third measurement reused them for TCP traceroutes to VPS 8443.
+Only public destination addresses and measurement parameters were submitted;
+no profiles, credentials, or the user's home/mobile addresses were sent to
+the measurement service.
+
+| Probe network | Location | VPS TCP 8443 replies | Control TCP 443 replies |
+| --- | --- | --- | --- |
+| MGTS, AS25513 | Moscow | 0/3 | 3/3 |
+| MTS, AS8359 | Novosibirsk | 0/3 | 3/3 |
+| Rostelecom, AS12389 | Kostroma | 0/3 | 3/3 |
+| Hetzner, AS24940 | Helsinki | 3/3 | 3/3 |
+
+The independent MGTS TCP trace showed only its local gateway, followed by
+timeouts; Rostelecom reached its BRAS before timeouts; the MTS trace returned
+no hops. The Finnish trace reached the VPS at hop 9 in approximately 28 ms.
+These traces support the paired-capture result and rule out this user's
+PC, phone, or home router as the sole explanation of the outage.
+
+Reproducible public results, created at 21:33–21:35 MSK:
+
+- VPS TCP: https://api.globalping.io/v1/measurements/2NkWC9gJUSGSR5Cs100021QoT
+- Same-probe control: https://api.globalping.io/v1/measurements/2wCtvt4H08dflqvw600021QoV
+- TCP traceroutes: https://api.globalping.io/v1/measurements/2rtEKdZI4XQhPurXA00021QoV
+
+Globalping API and protocol options were checked against its official source:
+https://github.com/jsdelivr/globalping/blob/master/public/v1/spec.yaml
+Windows interface and ICMP semantics were checked against Microsoft:
+https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options
+https://learn.microsoft.com/en-us/windows/win32/api/icmpapi/nf-icmpapi-icmpsendecho2ex
+
+### Conclusion and limits
+
+The evidence strongly indicates destination IPv4 filtering or a blackhole
+route on Russian access-network paths, consistent with the hosting provider's
+earlier TSPU restriction notice. The failed public TCP tests precede VPN
+authentication/TLS and reproduce across three independent Russian probes,
+while Finnish and replacement-VPN controls succeed. This is substantially
+more specific than merely observing an unavailable server.
+
+These measurements do not identify a particular TSPU device, prove the legal
+reason for filtering, determine the affected prefix length, or establish that
+every Russian network is affected. A provider must confirm its filtering or
+routing configuration. A different ingress address/relay or restoration by
+the operator is needed for direct IPv4 recovery; another application rebuild
+is not supported as a repair for the measured loss before the VPS.
+
+All bounded captures and isolated clients ended. The replacement VPN and server
+outbound control checks still returned HTTP 204 afterward. No server networking
+rules, VPN services, or client code were changed. The diagnostic server `mtr`
+binary itself aborted; an alternative raw-socket UDP trace was used, and only
+the newly generated crash report matching that run's PID/date/command was
+removed. The VPN cores retained their original PIDs. No additional support
+message, hosting purchase, public release, or Git push was made.

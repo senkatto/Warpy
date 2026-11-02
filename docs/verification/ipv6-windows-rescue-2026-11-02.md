@@ -6,7 +6,9 @@ The user requested free recovery first, excluded the other configured VPS
 targets, and chose to leave the hosting follow-up as a draft. Those VPSs were
 not contacted or changed. No support follow-up was submitted and no hosting
 purchase, primary IP change, reboot, public release, or Git push was performed.
-The working replacement VPN on the PC remained active throughout this work.
+The replacement VPN stayed active during preparation. The user subsequently
+authorized installing the Windows build, enabling Ethernet IPv6, and a short
+transition to SNKT-IPv6 while retaining the replacement VPN as a fallback.
 
 ## Free CDN experiment
 
@@ -59,10 +61,9 @@ enabled. Added `fdfe:dcba:9877::1/126` to the shared Windows TUN address list.
 Existing IPv4 DNS policy, IPv6 rejection, and the direct route/TUN exclusion
 for the VPN server's IPv6 endpoint remain in place.
 
-This prepares IPv6 transport while keeping ordinary IPv6 traffic subject to
-the existing VPN policy. It does not enable Ethernet IPv6, unblock the server's
-IPv4, or establish a mobile-data fallback. The installer has not been applied
-on Windows and live IPv6 routing/leak behavior there remains unverified.
+This captures ordinary IPv6 traffic under the existing VPN policy. It does not
+unblock the server's IPv4 or establish a mobile-data fallback. Windows activation
+and its bounded live checks are recorded below.
 
 ## Verification and artifacts
 
@@ -89,8 +90,62 @@ on Windows and live IPv6 routing/leak behavior there remains unverified.
 - Installer SHA-256:
   `231599bb5b6fbeb87a0172a02ff7b01abf4f2b218cfc4778dfe9592b5363d119`.
 
-Applying the Ethernet protocol binding can restart the adapter; activation
-therefore requires a separately agreed transition from the currently working
-replacement VPN. No binding, DNS, or firewall settings have been changed.
-Microsoft's command behavior:
+## Authorized Windows activation
+
+The installer was applied with administrative confirmation. The installed
+executable matches the built executable except for the expected three-byte
+NSIS bundle-type marker. The updated service and native UI launched.
+
+Ethernet IPv6 was enabled on the inspected adapter (index 15). A persistent
+host route for `2001:470:1f14:4ec::2/128` through `fe80::1` was added. IPv6
+RA-based DNS was disabled and the physical IPv6 DNS-server list was emptied;
+the existing physical IPv4 DNS settings were retained. Firewall profiles and
+rules were not changed.
+
+The first helper attempt used an unsupported `New-NetRoute` PolicyStore value
+and rolled back. After correcting that command, the IPv6 socket returned
+Windows AccessDenied / WSAEACCES 10013 while Sota Connect was connected. The
+source address and endpoint route were valid. After disconnecting Sota, the
+same endpoint TCP check succeeded. This is consistent with the other client's
+IPv6 protection; the responsible WFP filter was not independently identified.
+
+The agent disconnected Sota before activating Warpy. The user quickly enabled
+Warpy themselves and restored the connection. Subsequent checks preserved that
+working connection. Sota remains installed and disconnected.
+
+The helper's endpoint-only guard initially found no physical IPv6 default
+route, but a physical `::/0` route was present after the transition. The helper
+result must not be read as an enduring no-default-route guarantee. Live Warpy
+routes instead capture public IPv6 using more-specific prefixes, excluding
+only the server endpoint from that capture. No system-wide kill switch was
+enabled; behavior while Warpy is disconnected and across a reboot was not
+verified.
+
+Live observations around 23:41-23:43 MSK:
+
+- `warpy-tun` was up, with both TUN address families present. The running
+  sing-box had established TCP connections to the actual server's IPv6:8443
+  using the native Ethernet global IPv6 source address.
+- Default HTTPS returned 204 through local `172.29.99.1`; the observed public
+  IPv4 egress was the VPS `89.125.86.185`, confirming no dependence on Sota.
+- A 1 MiB HTTPS download completed in 1.13 s. A subsequent 10 MiB download
+  completed in 1.52 s (about 6.9 MB/s). These are bounded checks, not a sustained
+  throughput or outage-free guarantee.
+- YouTube's page returned HTTP 200 in 1.12 s. The user confirmed sites,
+  YouTube, and Telegram were working normally.
+- Route lookup for `1.1.1.1` and `2606:4700:4700::1111` selected `warpy-tun`.
+  HTTPS attempts to that IPv6 literal and `2001:4860:4860::8888` were reset,
+  consistent with the configured ordinary-IPv6 rejection rather than a direct
+  physical escape.
+- TUN DNS servers were `172.29.99.2` and `fdfe:dcba:9877::2`; physical IPv6
+  DNS was empty. OS DNS resolution succeeded. No packet-level DNS capture or
+  full browser/WebRTC leak audit was performed in this activation check.
+
+SNKT-IPv6 is therefore a verified working home-network path on this PC and
+the test phone. The IPv4 outage and IPv4-only mobile-data path remain unresolved.
+No production server restart, paid service, public release, or support reply
+was needed for this recovery.
+
+Microsoft's adapter and route command behavior:
 https://learn.microsoft.com/en-us/powershell/module/netadapter/enable-netadapterbinding
+https://learn.microsoft.com/en-us/powershell/module/nettcpip/new-netroute

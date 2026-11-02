@@ -38,11 +38,46 @@ profiles failed when inspected on home Wi-Fi.
 `SNKT-IPv6` requires a usable IPv6 connection. It must not be described as a
 verified mobile-data fallback or a permanent repair of the IPv4/DNS failures.
 The cellular internet network in the captured state had only an IPv4 address.
-On follow-up, the user also reported that the original IPv4 SNKT profile failed
-without Wi-Fi. A direct cellular baseline without VPN remains necessary before
-assigning a cause to that separate failure. Standard Android network policy
-reported no effective UID block for Warpy while foregrounded; background data
-restriction was disabled.
+The user also reported that the original IPv4 SNKT profile failed without Wi-Fi.
+Standard Android network policy reported no effective UID block for Warpy while
+foregrounded; background data restriction was disabled. Always-on VPN lockdown
+and system HTTP proxy were off; private DNS was in opportunistic mode.
+
+A subsequent controlled mobile-only test at 17:49 MSK ran with Warpy stopped
+and Wi-Fi temporarily disabled, then restored Wi-Fi automatically. An IPv4
+HTTPS request returned HTTP 204 in 0.324 s from the cellular interface. TCP
+connections to the VPS's ports 8443 and 2053 each timed out after 3 s, and a
+parallel server capture did not observe their SYNs. Earlier non-VPN Wi-Fi
+requests to Google (IPv4 and IPv6) and Yandex also returned successfully.
+These direct tests establish an endpoint/path failure outside the Android VPN;
+they do not by themselves diagnose the user's reported browser failures.
+
+Both SIM APNs already used IPV4V6, but the active Yota data connection was not
+assigned a global IPv6 address. No APN settings were changed.
+
+## Hosting panel inspection
+
+AdminVPS identifies service 299550 as a VPS in Finland. Its dashboard explicitly
+warns of new TSPU/RKN restrictions affecting European servers and a support
+response time of 1–2 days. The server has one IPv4 address. An additional IPv4
+is offered for 299 RUB on the monthly billing cycle; it was not ordered, and
+its reachability is unverified. No service, billing, network, or access settings
+were changed in the panel.
+
+The relevant old ticket 350202 contains an August 30 support reply stating that
+they updated this VPS's network configuration. The user explicitly approved
+sending the prepared request. Ticket **171199** was created at 18:10 MSK and
+its posted text and in-progress status were verified. Only an automated reply
+was present; there was no engineer's resolution at verification time.
+
+The request includes current measurements and explicit instructions to preserve
+the existing IP/connections, avoid a reboot/migration, and not add paid services
+without separate agreement. Root credentials were not provided: the form's
+required access fields contain an explicit non-credential notice. The message
+omits the client's home/mobile public IPs, although the provider automatically
+records the web request's source IP. No attachments were uploaded. A confirmation
+screenshot was saved privately for the user; ticket access tokens are not
+included in this repository document.
 
 ## Captured application failures and change
 

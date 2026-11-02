@@ -283,3 +283,25 @@ binary itself aborted; an alternative raw-socket UDP trace was used, and only
 the newly generated crash report matching that run's PID/date/command was
 removed. The VPN cores retained their original PIDs. No additional support
 message, hosting purchase, public release, or Git push was made.
+
+## Subsequent read-only router inspection
+
+The user subsequently logged into the Innbox G84 interface and reiterated that
+nothing must be disrupted. Only the existing information, system log, and
+routing status pages were read; no settings, logging options, or connectivity
+state were changed.
+
+The status page reported approximately 7 days 15 hours of continuous WAN
+connection time and a WAN connection count of one. The latest 50 log entries
+covered roughly 20:34–22:23 on the router clock, including the recent PC outage;
+they showed repeated DHCP receipts of the same WAN address, time synchronization,
+Wi-Fi client events, and the user's GUI login. No WAN link-down or reboot event
+was present in that viewed interval. This limited log view is not a full
+firewall audit.
+
+The displayed IPv4 routing table contained the normal default route through
+the provider gateway, LAN/WAN connected routes, and provider DNS routes. It
+contained no destination-specific route for the VPS address or its network.
+An IPv6 default route was also present. These observations support the prior
+cross-network diagnosis; they do not establish the absence of all router
+filtering policies. The router and both VPN connections were left untouched.

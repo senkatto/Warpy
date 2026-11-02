@@ -264,6 +264,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_SELECT_OUTBOUND -> {
+                startForeground()
                 val tag = intent.getStringExtra(EXTRA_OUTBOUND_TAG).orEmpty()
                 if (tag.isNotBlank()) {
                     cancelWakeProbeWork()
@@ -330,6 +331,9 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                     stopSelf()
                     return Service.START_NOT_STICKY
                 }
+                // A previous core may take time to close; satisfy the foreground
+                // service deadline before queueing work behind that teardown.
+                startForeground()
                 explicitStopRequested = false
                 val config = if (intent?.hasExtra(EXTRA_CONFIG) == true) {
                     intent.getStringExtra(EXTRA_CONFIG).orEmpty().also { saveLastConfig(it) }

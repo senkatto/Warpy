@@ -974,6 +974,29 @@ pub(super) fn share_link(p: &Value) -> Result<String, String> {
 mod tests {
     use super::*;
     #[test]
+    fn ipv6_endpoint_bypasses_the_tun_while_other_ipv6_is_captured_and_rejected() {
+        let profile = parse_link(
+            "vless://00000000-0000-4000-8000-000000000000@[2001:db8::10]:8443?security=reality&sni=www.example.com&pbk=public-key&sid=0123abcd&type=tcp",
+        ).unwrap();
+        let config = runtime(&[profile], 0, &json!({}), false).unwrap().0;
+        let tun = &config["inbounds"][0];
+        assert!(tun["address"].as_array().unwrap().iter().any(|address| {
+            address.as_str().unwrap().contains(':')
+        }));
+        assert!(tun["route_exclude_address"].as_array().unwrap().contains(&json!("2001:db8::10/128")));
+        let rules = config["route"]["rules"].as_array().unwrap();
+        let endpoint = rules.iter().position(|rule| {
+            rule["outbound"] == "direct"
+                && rule["ip_cidr"].as_array().is_some_and(|values| values.contains(&json!("2001:db8::10")))
+        }).unwrap();
+        let reject = rules.iter().position(|rule| {
+            rule["action"] == "reject"
+                && rule["ip_cidr"].as_array().is_some_and(|values| values.contains(&json!("::/0")))
+        }).unwrap();
+        assert!(endpoint < reject);
+    }
+
+    #[test]
     fn rust_config_preserves_legacy_regression_cases() {
         let cases: Vec<Value> =
             serde_json::from_str(include_str!("../../../test/fixtures/rust-config.json")).unwrap();

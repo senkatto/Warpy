@@ -294,6 +294,26 @@ test('excludes an IP VPN endpoint from the Windows TUN route', () => {
   assert.deepEqual(buildSingBoxConfig(profile).inbounds[0].route_exclude_address, ['203.0.113.10/32']);
 });
 
+test('captures IPv6 traffic while keeping an IPv6 VPN endpoint outside the TUN', () => {
+  const profile = parseProfileLink(
+    'vless://00000000-0000-4000-8000-000000000000@[2001:db8::10]:8443'
+      + '?security=reality&sni=www.example.com&pbk=public-key&sid=0123abcd&type=tcp#IPv6',
+  );
+
+  for (const config of [buildSingBoxConfig(profile), buildRuntimeSingBoxConfig([profile], 0).config]) {
+    const tun = config.inbounds.find(inbound => inbound.type === 'tun');
+    assert.ok(tun.address.some(address => address.includes(':')), 'IPv6 traffic must enter the TUN');
+    assert.ok(tun.route_exclude_address.includes('2001:db8::10/128'));
+    const endpointRule = config.route.rules.findIndex(
+      rule => rule.outbound === 'direct' && rule.ip_cidr?.includes('2001:db8::10'),
+    );
+    const ipv6Reject = config.route.rules.findIndex(
+      rule => rule.action === 'reject' && rule.ip_cidr?.includes('::/0'),
+    );
+    assert.ok(endpointRule >= 0 && ipv6Reject > endpointRule);
+  }
+});
+
 test('does not hold new connections for a one-second protocol sniff', () => {
   const profile = parseProfileLink(
     'vless://00000000-0000-4000-8000-000000000000@example.com:443'

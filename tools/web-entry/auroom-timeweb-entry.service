@@ -1,0 +1,16 @@
+[Unit]
+Description=Private Auroom website delivery channel to Timeweb
+After=network-online.target warp-svc.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/curl --proxy socks5h://127.0.0.1:40000 --connect-timeout 5 --max-time 8 --silent --output /dev/null http://cc43914.tmweb.ru/
+ExecStart=/usr/bin/ssh -N -T -i /root/.ssh/id_timeweb_web_entry -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/web-entry-bridge/known_hosts -o ConnectTimeout=25 -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -o "ProxyCommand=/usr/bin/python3 /root/web-entry-bridge/socks-ssh-proxy.py" -R /home/c/cc43914/web-entry/auroom-origin.sock:127.0.0.1:4321 cc43914@185.114.245.75
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

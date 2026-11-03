@@ -82,3 +82,35 @@ The crash buffer also retained earlier native `libhiddify-core.so` SIGABRTs
 at 13:17 and 14:03. Their single native frame does not establish the cause.
 They were not reproduced or claimed fixed by the Wi-Fi recovery; the current
 failed attempt had a separate, directly observed routing failure.
+
+## Automatic recovery without additional system privileges
+
+The user chose not to grant additional system privileges. No Shizuku helper,
+global connectivity-policy change, root operation, or APK/source change was
+made. Ordinary applications targeting Android 10 or later cannot toggle Wi-Fi
+with `WifiManager.setWifiEnabled`; exceptions for device/profile owners and
+system applications do not apply to Warpy:
+https://developer.android.com/reference/android/net/wifi/WifiManager#setWifiEnabled(boolean)
+
+The phone's imported reserve profiles were checked by Warpy's separate direct
+profile-probe service while SNKT-IPv6 stayed selected. No usable IPv4 reserve
+was established; the displayed checks were unavailable. This does not establish
+whether those subscriptions are current or diagnose every reserve endpoint.
+
+At 17:28 MSK, a Wi-Fi-bound IPv4 control returned HTTP 204 in 0.204 seconds;
+a connection to the VPS IPv4 on TCP 8443 timed out. The phone's IPv6 default
+route and acceptance of router advertisements remained present. The cellular
+interface with an IPv6 address was an IMS network, not the Internet-capable
+data network, so that address was not treated as a usable mobile fallback.
+
+Server inspection confirmed the original Xray PID 1271531 on TCP 8443 and
+Hysteria PID 1271672 on UDP 2443. Native server IPv6 HTTPS returned 204. These
+processes are not standalone `xray.service`/`hysteria-server.service` units;
+querying those nonexistent unit names is not evidence of stopped VPN cores.
+
+Restoring the suppressed Android Wi-Fi IPv6 default route is therefore not
+implemented or claimed fixed. Without additional system privileges, reliable
+recovery from this specific condition needs an independently reachable ingress
+or a repair to the underlying network. Repeatedly restarting the VPN core
+cannot restore the missing physical route. The working phone SNKT-IPv6 and
+desktop alternate VPN were preserved throughout these checks.

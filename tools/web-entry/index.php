@@ -4,7 +4,7 @@ ini_set('zlib.output_compression', '0');
 $host = strtolower(explode(':', $_SERVER['HTTP_HOST'] ?? '', 2)[0]);
 $method = $_SERVER['REQUEST_METHOD'];
 $technical = $host === 'cc43914.tmweb.ru';
-$hosts = ['auroom.one', 'www.auroom.one'];
+$hosts = ['auroom.one', 'www.auroom.one', 'fendino.ru', 'www.fendino.ru'];
 if (!in_array($host, $hosts, true) && !$technical) {
     http_response_code(421);
     exit;
@@ -17,21 +17,22 @@ if (!in_array($method, ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTION
     http_response_code(405);
     exit;
 }
-$origin = $technical ? 'auroom.one' : $host;
+$fendino = in_array($host, ['fendino.ru', 'www.fendino.ru'], true);
+$origin = $fendino ? 'fendino.ru' : 'auroom.one';
 $uri = $_SERVER['REQUEST_URI'] ?? '/';
 if (!str_starts_with($uri, '/')) {
     http_response_code(400);
     exit;
 }
-if ($host === 'www.auroom.one') {
+if ($host === 'www.' . $origin) {
     http_response_code(301);
-    header('Location: https://auroom.one' . $uri);
+    header('Location: https://' . $origin . $uri);
     exit;
 }
 if ($technical) {
     header('X-Robots-Tag: noindex, nofollow');
 }
-$socket = dirname(__DIR__) . '/auroom-origin.sock';
+$socket = dirname(__DIR__) . ($fendino ? '/fendino-origin.sock' : '/auroom-origin.sock');
 $hop = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'content-length'];
 $headers = [];
 foreach (getallheaders() as $name => $value) {

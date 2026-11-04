@@ -2,7 +2,7 @@ DirectoryIndex index.php
 Options -Indexes
 php_flag enable_post_data_reading Off
 RewriteEngine On
-RewriteCond %{HTTP_HOST} ^(?:www\.)?auroom\.one$ [NC]
+RewriteCond %{HTTP_HOST} ^(?:www\.)?(?:auroom\.one|fendino\.ru)$ [NC]
 RewriteCond %{HTTPS} !=on
 RewriteCond %{HTTP:X-Forwarded-Proto} !https [NC]
 RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=302,L,NE]

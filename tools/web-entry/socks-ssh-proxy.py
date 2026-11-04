@@ -4,6 +4,7 @@ import os
 import select
 import socket
 import struct
+import sys
 
 
 def receive(sock, size):
@@ -16,11 +17,17 @@ def receive(sock, size):
     return result
 
 
+family, target = {
+    "premium46": (socket.AF_INET6, "2a03:6f00:6:1::b972:f54b"),
+    "bitrix360": (socket.AF_INET, "185.114.245.110"),
+}[sys.argv[1] if len(sys.argv) > 1 else "premium46"]
+
 with socket.create_connection(("127.0.0.1", 40000), timeout=20) as connection:
     connection.sendall(b"\x05\x01\x00")
     if receive(connection, 2) != b"\x05\x00":
         raise ConnectionError("WARP SOCKS authentication failed")
-    connection.sendall(b"\x05\x01\x00\x04" + socket.inet_pton(socket.AF_INET6, "2a03:6f00:6:1::b972:f54b") + struct.pack("!H", 22))
+    address_type = b"\x04" if family == socket.AF_INET6 else b"\x01"
+    connection.sendall(b"\x05\x01\x00" + address_type + socket.inet_pton(family, target) + struct.pack("!H", 22))
     answer = receive(connection, 4)
     if answer[1] != 0:
         raise ConnectionError("WARP SOCKS connection rejected")

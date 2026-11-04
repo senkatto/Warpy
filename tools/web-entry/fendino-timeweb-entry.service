@@ -1,0 +1,15 @@
+[Unit]
+Description=Private Fendino website delivery channel to Timeweb
+After=network-online.target warp-svc.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -T -i /root/.ssh/id_timeweb_web_entry -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/web-entry-bridge/fendino_known_hosts -o ConnectTimeout=25 -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -o "ProxyCommand=/usr/bin/python3 /root/web-entry-bridge/fendino-socks-ssh-proxy.py bitrix360" -R /home/c/chinacoderu/fendino-entry/fendino-origin.sock:127.0.0.1:3200 chinacoderu@185.114.245.110
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

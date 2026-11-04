@@ -1198,7 +1198,8 @@ internal fun normalizeTunnelSite(value: String): String? {
         .substringBefore('/')
         .substringBefore(':')
         .trim('.')
-    return host.takeIf { it.isNotBlank() && it.contains('.') && it.none(Char::isWhitespace) }
+    val isDomainSuffix = host.contains('.') || host.matches(Regex("[a-z]{2,63}|xn--[a-z0-9-]{1,59}"))
+    return host.takeIf { it.isNotBlank() && isDomainSuffix && it.none(Char::isWhitespace) }
 }
 
 internal fun AppSettings.removeProfile(index: Int): AppSettings? {

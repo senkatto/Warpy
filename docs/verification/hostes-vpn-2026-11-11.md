@@ -152,3 +152,13 @@ SotaVPN retained PID 38256, the Warpy background service retained PID 5768,
 and all 128 observed IPv4 routes were unchanged. The current connection still
 returned HTTP 200 after import. No connection to a new Hostes profile was
 activated in the main Warpy client.
+
+## Follow-up: service migration
+
+The subsequent migration of websites, databases and bots is recorded in
+[hostes-services-migration-2026-11-11.md](hostes-services-migration-2026-11-11.md).
+That follow-up supersedes the initial standalone ACME arrangement: the IP
+certificate now uses Caddy's HTTP webroot, and public TCP/443 is shared through
+HAProxy with the primary REALITY service. The three imported Hostes profiles
+retain their original credentials and ports. The additional migrated legacy
+profiles use VLESS/2053 and Hysteria/2444.

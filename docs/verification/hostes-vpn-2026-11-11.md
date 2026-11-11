@@ -134,3 +134,21 @@ Final deployed configuration SHA-256:
 To stop this test deployment, disable/stop `warpy-xray`, `warpy-hysteria`, and
 `warpy-cert-renew.timer` **on the new VPS only**. The old server and the
 currently active desktop connection are independent of these services.
+
+## PC profile import
+
+Added all three profiles to the installed Windows Warpy client in the `Hostes`
+group. The existing 54 profiles, selected index, preferred profile, and other
+settings were preserved; the final count is 57. An encrypted pre-import
+settings snapshot is in the private `pc-import` operations directory.
+
+SotaVPN was the currently running VPN, and Warpy was stopped. Since ordinary
+Warpy URI import would automatically start a connection in that state, the
+profiles were appended to its DPAPI-protected settings while only its GUI was
+closed and reopened. No VPN start/switch command was used. The native UI
+subsequently displayed the three Hostes profiles, with SNKT-IPv6 still selected.
+
+SotaVPN retained PID 38256, the Warpy background service retained PID 5768,
+and all 128 observed IPv4 routes were unchanged. The current connection still
+returned HTTP 200 after import. No connection to a new Hostes profile was
+activated in the main Warpy client.

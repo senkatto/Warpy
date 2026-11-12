@@ -300,7 +300,7 @@ test('captures IPv6 traffic while keeping an IPv6 VPN endpoint outside the TUN',
       + '?security=reality&sni=www.example.com&pbk=public-key&sid=0123abcd&type=tcp#IPv6',
   );
 
-  for (const config of [buildSingBoxConfig(profile), buildRuntimeSingBoxConfig([profile], 0).config]) {
+  for (const config of [buildSingBoxConfig(profile, { lan: true }), buildRuntimeSingBoxConfig([profile], 0, { lan: true }).config]) {
     const tun = config.inbounds.find(inbound => inbound.type === 'tun');
     assert.ok(tun.address.some(address => address.includes(':')), 'IPv6 traffic must enter the TUN');
     assert.ok(tun.route_exclude_address.includes('2001:db8::10/128'));
@@ -311,6 +311,12 @@ test('captures IPv6 traffic while keeping an IPv6 VPN endpoint outside the TUN',
       rule => rule.action === 'reject' && rule.ip_cidr?.includes('::/0'),
     );
     assert.ok(endpointRule >= 0 && ipv6Reject > endpointRule);
+    const sniff = config.route.rules.findIndex(rule => rule.action === 'sniff');
+    const ipv6Dns = config.route.rules.findIndex(rule => rule.ip_version === 6 && rule.action === 'hijack-dns');
+    const ipv6Lan = config.route.rules.findIndex(rule => rule.ip_version === 6 && rule.ip_is_private && rule.outbound === 'direct');
+    assert.ok(ipv6Dns >= 0 && ipv6Dns < ipv6Lan && ipv6Lan < ipv6Reject);
+    assert.ok(ipv6Reject < sniff, 'unsupported IPv6 must fail before the TCP connection is accepted for sniffing');
+    assert.equal(config.route.rules[ipv6Reject].no_drop, true);
   }
 });
 

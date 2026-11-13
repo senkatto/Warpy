@@ -406,7 +406,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             val previousIsValid = runConnectionProbe()
             ensureSessionOperationCurrent(generation)
             return if (previousIsValid &&
-                persistSelectedProfileForSession(generation, previousRuntimeProfileTag)
+                persistSelectedProfileForSession(generation, previousRuntimeProfileTag, settings)
             ) {
                 OutboundSwitchResult.RolledBack("Не удалось выбрать новый профиль")
             } else {
@@ -422,7 +422,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         val isValid = runConnectionProbe()
         ensureSessionOperationCurrent(generation)
         if (isValid) {
-            if (persistSelectedProfileForSession(generation, profileTag)) {
+            if (persistSelectedProfileForSession(generation, profileTag, settings)) {
                 Log.i(TAG, "Dynamic switch validation success for outbound $profileTag")
                 return OutboundSwitchResult.Succeeded(profileTag)
             }
@@ -432,7 +432,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             val rollbackValid = rollbackSelected && runConnectionProbe()
             ensureSessionOperationCurrent(generation)
             return if (rollbackValid &&
-                persistSelectedProfileForSession(generation, previousRuntimeProfileTag)
+                persistSelectedProfileForSession(generation, previousRuntimeProfileTag, settings)
             ) {
                 OutboundSwitchResult.RolledBack("Не удалось сохранить выбранный профиль")
             } else {
@@ -448,7 +448,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         val rollbackValid = rollbackSelected && runConnectionProbe()
         ensureSessionOperationCurrent(generation)
         return if (rollbackValid &&
-            persistSelectedProfileForSession(generation, previousRuntimeProfileTag)
+            persistSelectedProfileForSession(generation, previousRuntimeProfileTag, settings)
         ) {
             OutboundSwitchResult.RolledBack(
                 "Не удалось подключиться к новому профилю",
@@ -473,10 +473,14 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             }
         }
 
-    private suspend fun persistSelectedProfileForSession(generation: Long, tag: String): Boolean =
+    private suspend fun persistSelectedProfileForSession(
+        generation: Long,
+        tag: String,
+        expectedSettings: com.warpy.app.model.AppSettings,
+    ): Boolean =
         stateMutex.withLock {
             ensureSessionOperationCurrent(generation)
-            persistSelectedProfile(tag)
+            persistSelectedProfile(tag, expectedSettings)
         }
 
     private suspend fun ensureSessionOperationCurrent(generation: Long) {
@@ -492,19 +496,18 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private fun persistSelectedProfile(tag: String): Boolean {
+    private fun persistSelectedProfile(tag: String, expectedSettings: com.warpy.app.model.AppSettings): Boolean {
         val index = tag.removePrefix("profile_").toIntOrNull() ?: return false
         val store = com.warpy.app.data.SettingsStore(this)
-        val currentSettings = store.load()
-        if (index !in currentSettings.profiles.indices) return false
-        val selectedSettings = currentSettings.copy(activeProfileIndex = index)
+        if (index !in expectedSettings.profiles.indices) return false
+        val selectedSettings = expectedSettings.copy(activeProfileIndex = index)
         val selectedConfig = runCatching {
             SingBoxConfigBuilder.build(selectedSettings, filesDir = filesDir.absolutePath)
         }.getOrElse { error ->
             Log.e(TAG, "failed to build persisted profile configuration", error)
             return false
         }
-        if (!store.save(selectedSettings)) {
+        if (!store.saveSelectedProfile(index, expectedSettings)) {
             Log.e(TAG, "failed to persist selected profile index=$index")
             return false
         }

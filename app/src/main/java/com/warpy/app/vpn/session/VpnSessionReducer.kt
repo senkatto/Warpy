@@ -197,7 +197,7 @@ internal class VpnSessionReducer(
                 return@current VpnSessionReduction(snapshot)
             }
             VpnSessionReduction(
-                snapshot.copy(state = VpnState.Recovering, lastError = null),
+                snapshot.copy(state = VpnState.Recovering, connectedAtElapsedMillis = 0L, lastError = null),
                 listOf(
                     VpnSessionEffect.RecoverConnection(
                         generation = event.generation,
@@ -216,7 +216,7 @@ internal class VpnSessionReducer(
         is VpnSessionEvent.RecoveryDeferred -> current(snapshot, event.generation) {
             if (!snapshot.shouldRun) return@current VpnSessionReduction(snapshot)
             VpnSessionReduction(
-                snapshot.copy(state = VpnState.Recovering, lastError = event.message),
+                snapshot.copy(state = VpnState.Recovering, connectedAtElapsedMillis = 0L, lastError = event.message),
                 listOf(VpnSessionEffect.WaitForUpstream(event.generation)),
             )
         }
@@ -429,7 +429,7 @@ internal class VpnSessionReducer(
     ): VpnSessionReduction = current(snapshot, event.generation) {
         if (event.recoverable && snapshot.shouldRun) {
             VpnSessionReduction(
-                snapshot.copy(state = VpnState.Recovering, lastError = event.message),
+                snapshot.copy(state = VpnState.Recovering, connectedAtElapsedMillis = 0L, lastError = event.message),
                 listOf(
                     VpnSessionEffect.RecoverConnection(
                         generation = event.generation,
@@ -493,7 +493,8 @@ internal class VpnSessionReducer(
             snapshot.copy(
                 generation = generation,
                 state = VpnState.Recovering,
-                lastError = "Waiting for network",
+                connectedAtElapsedMillis = 0L,
+                lastError = "Ожидание сети",
             ),
             buildList {
                 if (previousGeneration > 0L) {

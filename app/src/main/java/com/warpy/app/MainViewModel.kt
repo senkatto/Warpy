@@ -580,12 +580,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         clearCommandError()
     }
 
-    fun applyServiceConnecting() {
+    fun applyServiceConnecting(message: String) {
         _state.value = _state.value.copy(
             vpnStartPending = false,
             diagnostics = _state.value.diagnostics.copy(
                 status = VpnStatus.Connecting,
-                message = "Подключение...",
+                message = message,
+                connectedAtMillis = 0L,
+                uptimeText = "",
             ),
             commandError = null,
         )

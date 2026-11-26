@@ -336,7 +336,7 @@ class VpnSessionReducerTest {
         )
 
         assertEquals(VpnState.Recovering, lost.snapshot.state)
-        assertEquals(connected.connectedAtElapsedMillis, lost.snapshot.connectedAtElapsedMillis)
+        assertEquals(0L, lost.snapshot.connectedAtElapsedMillis)
         assertEquals(connected.generation + 1L, lost.snapshot.generation)
         assertEquals(
             listOf(

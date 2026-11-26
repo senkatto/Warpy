@@ -534,7 +534,9 @@ pub(super) fn selectable(
     }
     rules.push(json!({"inbound":["tun-in"],"ip_version":6,"port":53,"action":"hijack-dns"}));
     if yes(settings, "lan") {
-        rules.push(json!({"ip_version":6,"ip_is_private":true,"action":"route","outbound":"direct"}));
+        rules.push(
+            json!({"ip_version":6,"ip_is_private":true,"action":"route","outbound":"direct"}),
+        );
     }
     // Reject unsupported IPv6 before sniffing accepts the TCP connection.
     // A reset during TLS is too late for browsers to fall back to IPv4.
@@ -984,29 +986,51 @@ mod tests {
         let profile = parse_link(
             "vless://00000000-0000-4000-8000-000000000000@[2001:db8::10]:8443?security=reality&sni=www.example.com&pbk=public-key&sid=0123abcd&type=tcp",
         ).unwrap();
-        let config = runtime(&[profile], 0, &json!({"lan":true}), false).unwrap().0;
+        let config = runtime(&[profile], 0, &json!({"lan":true}), false)
+            .unwrap()
+            .0;
         let tun = &config["inbounds"][0];
-        assert!(tun["address"].as_array().unwrap().iter().any(|address| {
-            address.as_str().unwrap().contains(':')
-        }));
-        assert!(tun["route_exclude_address"].as_array().unwrap().contains(&json!("2001:db8::10/128")));
+        assert!(tun["address"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|address| { address.as_str().unwrap().contains(':') }));
+        assert!(tun["route_exclude_address"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("2001:db8::10/128")));
         let rules = config["route"]["rules"].as_array().unwrap();
-        let endpoint = rules.iter().position(|rule| {
-            rule["outbound"] == "direct"
-                && rule["ip_cidr"].as_array().is_some_and(|values| values.contains(&json!("2001:db8::10")))
-        }).unwrap();
-        let reject = rules.iter().position(|rule| {
-            rule["action"] == "reject"
-                && rule["ip_cidr"].as_array().is_some_and(|values| values.contains(&json!("::/0")))
-        }).unwrap();
+        let endpoint = rules
+            .iter()
+            .position(|rule| {
+                rule["outbound"] == "direct"
+                    && rule["ip_cidr"]
+                        .as_array()
+                        .is_some_and(|values| values.contains(&json!("2001:db8::10")))
+            })
+            .unwrap();
+        let reject = rules
+            .iter()
+            .position(|rule| {
+                rule["action"] == "reject"
+                    && rule["ip_cidr"]
+                        .as_array()
+                        .is_some_and(|values| values.contains(&json!("::/0")))
+            })
+            .unwrap();
         assert!(endpoint < reject);
-        let sniff = rules.iter().position(|rule| rule["action"] == "sniff").unwrap();
-        let dns = rules.iter().position(|rule| {
-            rule["action"] == "hijack-dns" && rule["ip_version"] == 6
-        }).unwrap();
-        let lan = rules.iter().position(|rule| {
-            rule["outbound"] == "direct" && rule["ip_version"] == 6
-        }).unwrap();
+        let sniff = rules
+            .iter()
+            .position(|rule| rule["action"] == "sniff")
+            .unwrap();
+        let dns = rules
+            .iter()
+            .position(|rule| rule["action"] == "hijack-dns" && rule["ip_version"] == 6)
+            .unwrap();
+        let lan = rules
+            .iter()
+            .position(|rule| rule["outbound"] == "direct" && rule["ip_version"] == 6)
+            .unwrap();
         assert!(dns < lan && lan < reject && reject < sniff);
         assert_eq!(rules[reject]["no_drop"], true);
     }

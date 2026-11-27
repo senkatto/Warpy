@@ -103,5 +103,5 @@ private fun LocalProxyConfig.basicAuthorization(): String {
     return "Basic ${Base64.getEncoder().encodeToString(credentials)}"
 }
 
-private const val DEFAULT_TUNNEL_VALIDATION_URL = "https://www.gstatic.com/generate_204"
-private const val DEFAULT_TUNNEL_VALIDATION_FALLBACK_URL = "https://cp.cloudflare.com/generate_204"
+private const val DEFAULT_TUNNEL_VALIDATION_URL = "https://cp.cloudflare.com/generate_204"
+private const val DEFAULT_TUNNEL_VALIDATION_FALLBACK_URL = "https://www.gstatic.com/generate_204"

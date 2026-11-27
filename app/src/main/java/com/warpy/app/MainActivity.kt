@@ -74,11 +74,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.FastOutSlowInEasing
 import kotlin.math.cos
 import kotlin.math.sin
@@ -127,6 +123,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -180,6 +177,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.warpy.app.model.AppSettings
@@ -225,7 +223,6 @@ import kotlinx.coroutines.withContext
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.atomic.AtomicBoolean
 
 private const val SPEED_TEST_GAUGE_MAX_MBPS = 300f
 private val SETTINGS_TITLE_GREEN = Color(0xFF55DCA7)
@@ -472,7 +469,7 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
             if (installIntent != null) {
                 runCatching { context.startActivity(installIntent) }
                     .onSuccess { viewModel.markUpdateInstallerOpened() }
-                    .onFailure { viewModel.failUpdateInstall(it.message.orEmpty()) }
+                    .onFailure { viewModel.failUpdateInstall("Android не открыл установщик обновления") }
             } else {
                 viewModel.failUpdateInstall("Файл обновления недоступен")
             }
@@ -489,10 +486,11 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
         } else if (viewModel.canInstallUpdates()) {
             runCatching { context.startActivity(installIntent) }
                 .onSuccess { viewModel.markUpdateInstallerOpened() }
-                .onFailure { viewModel.failUpdateInstall(it.message.orEmpty()) }
+                .onFailure { viewModel.failUpdateInstall("Android не открыл установщик обновления") }
         } else {
             viewModel.markUpdateAwaitingPermission()
-            updatePermissionLauncher.launch(viewModel.updatePermissionIntent())
+            runCatching { updatePermissionLauncher.launch(viewModel.updatePermissionIntent()) }
+                .onFailure { viewModel.failUpdateInstall("Разрешите Warpy устанавливать обновления") }
         }
     }
 
@@ -720,11 +718,8 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
 
     if (showQrScanner) {
         QrScannerScreen(
-            onResult = { value ->
-                viewModel.importProfile(value).also { imported ->
-                    if (imported) showQrScanner = false
-                }
-            },
+            onResult = viewModel::importProfile,
+            onImported = { showQrScanner = false },
             onBack = { showQrScanner = false },
         )
     }
@@ -744,7 +739,13 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
     UpdateBanner(
         state = state.update,
         onLater = viewModel::dismissUpdate,
-        onInstall = viewModel::downloadUpdate,
+        onInstall = {
+            if (state.update.stage == UpdateStage.Error && state.update.version.isBlank()) {
+                viewModel.checkForUpdates()
+            } else {
+                viewModel.downloadUpdate()
+            }
+        },
         modifier = Modifier
             .align(Alignment.TopCenter)
             .statusBarsPadding()
@@ -794,8 +795,12 @@ private fun UpdateBanner(
                             text = when (state.stage) {
                                 UpdateStage.Downloading -> "Скачиваем обновление"
                                 UpdateStage.AwaitingPermission -> "Разрешите установку обновления"
-                                UpdateStage.Error -> "Не удалось установить обновление"
-                                else -> "${localizedText("Доступна версия")} ${state.version}"
+                                UpdateStage.Error -> if (state.version.isBlank()) {
+                                    "Не удалось проверить обновления"
+                                } else {
+                                    "Не удалось установить обновление"
+                                }
+                                else -> "Доступна версия ${state.version}"
                             },
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -804,6 +809,12 @@ private fun UpdateBanner(
                             Text(
                                 text = "Warpy обновится и снова откроется",
                                 color = Color.White.copy(alpha = 0.54f),
+                                fontSize = 11.sp,
+                            )
+                        } else if (state.stage == UpdateStage.Error && state.message.isNotBlank()) {
+                            Text(
+                                text = state.message,
+                                color = Color.White.copy(alpha = 0.72f),
                                 fontSize = 11.sp,
                             )
                         }
@@ -1432,18 +1443,8 @@ private fun ConnectButton(
                     ProtocolChip(profile.protocol)
                 }
                 if (error && errorMessage.isNotBlank()) {
-                    val userFriendlyMessage = when {
-                        errorMessage.contains("fatal", ignoreCase = true) || errorMessage.contains("panic", ignoreCase = true) -> "Ошибка запуска ядра VPN"
-                        errorMessage.contains("port", ignoreCase = true) -> "Ошибка: Порт занят другим приложением"
-                        errorMessage.contains("permission", ignoreCase = true) -> "Ошибка доступа к VPN интерфейсу"
-                        errorMessage.contains("config", ignoreCase = true) -> "Ошибка конфигурации профиля"
-                        errorMessage.contains("timeout", ignoreCase = true) -> "Превышено время ожидания сервера"
-                        errorMessage.contains("refused", ignoreCase = true) -> "Соединение отклонено сервером"
-                        errorMessage.contains("ТУН", ignoreCase = true) || errorMessage.contains("туннель", ignoreCase = true) -> errorMessage
-                        else -> "Ошибка подключения к VPN"
-                    }
                     Text(
-                        text = userFriendlyMessage,
+                        text = errorMessage,
                         modifier = Modifier.widthIn(max = 360.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
@@ -2304,12 +2305,12 @@ private fun ProfileRow(
         ProtocolChip(profile.protocol, active = selected)
         Column(modifier = Modifier.weight(1f)) {
             Text(profile.displayName(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val probeText = when (probe?.status) {
+            val probeText = localizedText(when (probe?.status) {
                 ProfileProbeStatus.Checking -> "проверка…"
                 ProfileProbeStatus.Available -> "${probe.delayMillis} мс"
                 ProfileProbeStatus.Unavailable -> "недоступен"
                 null -> "не проверен"
-            }
+            })
             Text(
                 "${profile.server}:${profile.port} · $probeText",
                 style = MaterialTheme.typography.bodySmall,
@@ -2400,24 +2401,40 @@ private fun ShareProfileDialog(profile: VpnProfile, onDismiss: () -> Unit) {
 
 @Composable
 private fun AddProfileDialog(
-    onImportValue: (String) -> Boolean,
+    onImportValue: suspend (String) -> Result<Unit>,
     onScanQr: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    var importError by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var importError by remember { mutableStateOf<String?>(null) }
+    var progress by remember { mutableStateOf<String?>(null) }
+    val importValue: suspend (String) -> Unit = { value ->
+        importError = null
+        progress = profileImportProgress(value)
+        val result = onImportValue(value)
+        progress = null
+        result.onSuccess { onDismiss() }.onFailure { error ->
+            importError = error.message ?: "Не удалось распознать VPN-профиль."
+        }
+    }
     val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
             onScanQr()
         }
     }
     val qrLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri != null) {
-            val value = decodeQrFromImage(context, uri)
-            if (value.isNullOrBlank()) {
-                onImportValue("")
-            } else {
-                if (onImportValue(value)) onDismiss()
+        if (uri != null && progress == null) {
+            progress = "Читаем QR-код..."
+            importError = null
+            scope.launch {
+                val value = withContext(Dispatchers.IO) { decodeQrFromImage(context, uri) }
+                if (value.isNullOrBlank()) {
+                    progress = null
+                    importError = "На изображении не найден QR-код"
+                } else {
+                    importValue(value)
+                }
             }
         }
     }
@@ -2427,37 +2444,29 @@ private fun AddProfileDialog(
         title = { Text("Добавить профиль") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                AddMethodButton(Icons.Default.ContentPaste, "Вставить из буфера") {
+                val enabled = progress == null
+                AddMethodButton(Icons.Default.ContentPaste, "Вставить из буфера", enabled) {
                     val clipboard = context.getSystemService(ClipboardManager::class.java)
-                    val item = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                    val item = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
                     val text = item?.text?.toString()
                         ?: item?.uri?.toString()
-                        ?: item?.coerceToText(context)?.toString()
-                        .orEmpty()
-                    if (onImportValue(text)) {
-                        onDismiss()
-                    } else {
-                        importError = if (text.isBlank()) {
-                            "Буфер обмена пуст."
-                        } else {
-                            "Не удалось распознать VPN-профиль."
-                        }
-                    }
+                        ?: item?.coerceToText(context)?.toString().orEmpty()
+                    scope.launch { if (progress == null) importValue(text) }
                 }
-                AddMethodButton(Icons.Default.QrCodeScanner, "Считать QR из изображения") {
+                AddMethodButton(Icons.Default.QrCodeScanner, "Считать QR из изображения", enabled) {
                     qrLauncher.launch("image/*")
                 }
-                AddMethodButton(Icons.Default.CameraAlt, "Сканировать QR камерой") {
+                AddMethodButton(Icons.Default.CameraAlt, "Сканировать QR камерой", enabled) {
                     cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                 }
                 Text(
-                    "Тип профиля определяется автоматически.",
+                    progress ?: "Тип профиля определяется автоматически.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (importError.isNotBlank()) {
+                importError?.let { message ->
                     Text(
-                        importError,
+                        message,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -2474,21 +2483,34 @@ private fun AddProfileDialog(
 }
 
 @Composable
-private fun AddMethodButton(icon: ImageVector, text: String, onClick: () -> Unit) {
-    OutlinedButton(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+private fun AddMethodButton(icon: ImageVector, text: String, enabled: Boolean = true, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.size(6.dp))
         Text(text, maxLines = 1)
     }
 }
 
+private fun profileImportProgress(value: String): String =
+    if (value.trimStart().startsWith("https://", ignoreCase = true)) {
+        "Загрузка подписки..."
+    } else {
+        "Проверяем профиль..."
+    }
+
 @Composable
-private fun QrScannerScreen(onResult: (String) -> Boolean, onBack: () -> Unit) {
-    val context = LocalContext.current
+private fun QrScannerScreen(
+    onResult: suspend (String) -> Result<Unit>,
+    onImported: () -> Unit,
+    onBack: () -> Unit,
+) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     val currentOnResult by rememberUpdatedState(onResult)
-    val handled = remember { AtomicBoolean(false) }
+    val currentOnImported by rememberUpdatedState(onImported)
     var scannerView by remember { mutableStateOf<DecoratedBarcodeView?>(null) }
+    var importing by remember { mutableStateOf(false) }
+    var lastAttempt by remember { mutableStateOf<String?>(null) }
     var hintText by remember { mutableStateOf("Наведите камеру на QR-код профиля") }
 
     DisposableEffect(lifecycleOwner, scannerView) {
@@ -2538,12 +2560,16 @@ private fun QrScannerScreen(onResult: (String) -> Boolean, onBack: () -> Unit) {
                         decodeContinuous(object : BarcodeCallback {
                             override fun barcodeResult(result: BarcodeResult?) {
                                 val value = result?.text?.trim().orEmpty()
-                                if (value.isBlank() || !handled.compareAndSet(false, true)) return
-                                ContextCompat.getMainExecutor(context).execute {
-                                    val imported = currentOnResult(value)
-                                    if (!imported) {
-                                        hintText = "QR-код не содержит поддерживаемый VPN-профиль"
-                                        handled.set(false)
+                                if (value.isBlank() || importing || value == lastAttempt) return
+                                importing = true
+                                lastAttempt = value
+                                hintText = profileImportProgress(value)
+                                scope.launch {
+                                    currentOnResult(value).onSuccess {
+                                        currentOnImported()
+                                    }.onFailure { error ->
+                                        hintText = error.message ?: "QR-код не содержит поддерживаемый VPN-профиль"
+                                        importing = false
                                     }
                                 }
                             }
@@ -2602,7 +2628,14 @@ private fun StatusPage(
     val scope = rememberCoroutineScope()
     val profile = settings.profile
     val statusEvents = remember { WarpyService.statusEvents(context) }
-    var checkResult by remember(settings.profile, settings.mtu, settings.appTunnelMode, settings.tunneledApps) {
+    var checkResult by remember(
+        settings.profile,
+        settings.mtu,
+        settings.appTunnelMode,
+        settings.tunneledApps,
+        settings.siteTunnelMode,
+        settings.tunneledSites,
+    ) {
         mutableStateOf("")
     }
     var checkingProfile by remember { mutableStateOf(false) }
@@ -2639,7 +2672,14 @@ private fun StatusPage(
                     StatusRow("Скорость", diagnostics.speedText)
                     StatusRow("Пинг", diagnostics.pingText)
                     StatusRow("MTU", settings.mtu.takeIf { it > 0 }?.toString() ?: "Авто")
-                    StatusRow("Туннелирование", appTunnelModeText(settings.appTunnelMode, settings.tunneledApps.size))
+                    StatusRow(
+                        "Приложения",
+                        tunnelModeText(settings.appTunnelMode, settings.tunneledApps.size, "Все приложения"),
+                    )
+                    StatusRow(
+                        "Сайты",
+                        tunnelModeText(settings.siteTunnelMode, settings.tunneledSites.size, "Все сайты"),
+                    )
                     if (checkResult.isNotBlank()) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Text(
@@ -2771,6 +2811,7 @@ private fun diagnosticReport(settings: AppSettings, diagnostics: Diagnostics): S
         appendLine("blockQuic=${settings.blockQuic}")
         appendLine("bypassLan=${settings.bypassLan}")
         appendLine("appTunnel=${settings.appTunnelMode} selected=${settings.tunneledApps.size}")
+        appendLine("siteTunnel=${settings.siteTunnelMode} selected=${settings.tunneledSites.size}")
     }
 }
 
@@ -2805,8 +2846,8 @@ private fun checkProfile(settings: AppSettings): String {
     )
 }
 
-private fun appTunnelModeText(mode: AppTunnelMode, count: Int): String = when (mode) {
-    AppTunnelMode.All -> "Все приложения"
+private fun tunnelModeText(mode: AppTunnelMode, count: Int, allLabel: String): String = when (mode) {
+    AppTunnelMode.All -> allLabel
     AppTunnelMode.Include -> "Только выбранные: $count"
     AppTunnelMode.Exclude -> "Исключить выбранные: $count"
 }
@@ -2815,7 +2856,11 @@ private fun updateSettingsSubtitle(state: UpdateUiState): String = when (state.s
     UpdateStage.Checking -> "Проверяем обновления..."
     UpdateStage.Available -> "Доступна версия ${state.version}"
     UpdateStage.Downloading -> "Скачиваем обновление"
-    UpdateStage.Error -> "Не удалось проверить обновления"
+    UpdateStage.Error -> if (state.version.isBlank()) {
+        "Не удалось проверить обновления"
+    } else {
+        "Не удалось установить обновление"
+    }
     else -> "Установлена версия ${BuildConfig.VERSION_NAME}"
 }
 
@@ -2843,7 +2888,11 @@ private fun SettingsPage(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
-    val batteryUnrestricted = remember { isIgnoringBatteryOptimizations(context) }
+    var batteryUnrestricted by remember(context) { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    LifecycleResumeEffect(context) {
+        batteryUnrestricted = isIgnoringBatteryOptimizations(context)
+        onPauseOrDispose { }
+    }
     var advancedExpanded by remember { mutableStateOf(false) }
     Scaffold { padding ->
         Column(
@@ -3634,11 +3683,15 @@ private const val APP_ICON_SIZE_PX = 96
 private fun decodeQrFromImage(context: Context, uri: Uri): String? = runCatching {
     context.contentResolver.openInputStream(uri)?.use { input ->
         val bitmap = BitmapFactory.decodeStream(input) ?: return@runCatching null
-        val pixels = IntArray(bitmap.width * bitmap.height)
-        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-        val source = RGBLuminanceSource(bitmap.width, bitmap.height, pixels)
-        val binaryBitmap = BinaryBitmap(HybridBinarizer(source))
-        MultiFormatReader().decode(binaryBitmap).text
+        try {
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            val source = RGBLuminanceSource(bitmap.width, bitmap.height, pixels)
+            val binaryBitmap = BinaryBitmap(HybridBinarizer(source))
+            MultiFormatReader().decode(binaryBitmap).text
+        } finally {
+            bitmap.recycle()
+        }
     }
 }.getOrNull()
 
@@ -3680,7 +3733,6 @@ private const val PROFILE_CHECK_TIMEOUT_MS = 2500
 class WarpStarCompose(
     val angle: Float,
     var r: Float,
-    var prevR: Float,
     val speed: Float,
     val baseColor: Color,
     val width: Float,
@@ -3698,7 +3750,6 @@ private fun spawnStar(randomStart: Boolean, uploadMode: Boolean): WarpStarCompos
     return WarpStarCompose(
         angle = angle,
         r = r,
-        prevR = r,
         speed = kotlin.random.Random.nextFloat() * 1.2f + 0.4f,
         baseColor = baseColor,
         width = kotlin.random.Random.nextFloat() * 1.5f + 0.8f,
@@ -3720,35 +3771,36 @@ fun WarpStarfield(
         MutableList(maxStars) { spawnStar(randomStart = true, uploadMode = uploadMode) }
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "warp-infinite")
-    val elapsedMillis by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1000f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "warp-elapsed"
-    )
-
     val speedFactor = (0.5f + (valueMbps / 300f).coerceAtMost(1f) * 4.5f) * 1.5f
+    val frameSpeedFactor by rememberUpdatedState(speedFactor)
+    var frameNanos by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(stars) {
+        var previousNanos = withFrameNanos { it }
+        while (true) {
+            val nowNanos = withFrameNanos { it }
+            val frameStep = (nowNanos - previousNanos).coerceAtMost(100_000_000L) / (1_000_000_000f / 60f)
+            previousNanos = nowNanos
+            stars.forEachIndexed { index, star ->
+                star.r += star.speed * frameSpeedFactor * frameStep
+                if (star.r > star.maxR) stars[index] = spawnStar(randomStart = false, uploadMode = uploadMode)
+            }
+            frameNanos = nowNanos
+        }
+    }
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        val dummy = elapsedMillis // Read to trigger redraw on every frame tick!
+        if (frameNanos == 0L) return@Canvas
         val cx = size.width / 2f
         val cy = size.height / 2f
         val scale = (min(size.width, size.height) / 2f) / 100f
 
-        stars.forEachIndexed { i, s ->
-            s.prevR = s.r
-            s.r += s.speed * speedFactor
-
+        stars.forEach { s ->
             if (s.r > 52f) {
                 val headR = s.r * scale
                 // Tail length multiplier grows dynamically as speed grows to make streaks look much longer
                 val tailLengthMultiplier = 3.6f + (valueMbps / 150f).coerceAtMost(1f) * 6.5f
                 // Clamp tailR to 42f so the tail never overlaps the center indicators and is hidden during fade-in
-                val tailR = max(42f, s.r - (s.r - s.prevR) * tailLengthMultiplier) * scale
+                val tailR = max(42f, s.r - s.speed * speedFactor * tailLengthMultiplier) * scale
 
                 val fadeIn = ((s.r - 52f) / 12f).coerceIn(0f, 1f)
                 val fadeOut = (1f - (s.r - (s.maxR - 12f)) / 12f).coerceIn(0f, 1f)
@@ -3771,9 +3823,6 @@ fun WarpStarfield(
                 }
             }
 
-            if (s.r > s.maxR) {
-                stars[i] = spawnStar(randomStart = false, uploadMode = uploadMode)
-            }
         }
     }
 }

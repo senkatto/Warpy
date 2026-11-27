@@ -50,13 +50,14 @@ object SingBoxConfigBuilder {
         outbounds.put(JSONObject(mapOf("type" to "direct", "tag" to CoreContract.Tags.direct)))
         outbounds.put(JSONObject(mapOf("type" to "block", "tag" to CoreContract.Tags.block)))
 
+        val tunneledSites = settings.tunneledSites.filter(String::isNotBlank).sorted().toJsonArray()
         return JSONObject()
             .put("log", JSONObject(mapOf("level" to if (BuildConfig.DEBUG) "debug" else "warn")))
-            .put("dns", dns(settings))
+            .put("dns", dns(settings, tunneledSites))
             .put("inbounds", inbounds)
             .put("outbounds", outbounds)
             .apply { if (endpoints.length() > 0) put("endpoints", endpoints) }
-            .put("route", route(settings, filesDir, settings.profiles.getOrNull(settings.activeProfileIndex)))
+            .put("route", route(settings, filesDir, settings.profile, tunneledSites))
             .toString(2)
     }
 
@@ -170,7 +171,7 @@ object SingBoxConfigBuilder {
             ),
         )
 
-    private fun dns(settings: AppSettings): JSONObject {
+    private fun dns(settings: AppSettings, tunneledSites: JSONArray): JSONObject {
         val rules = JSONArray()
         val remoteServer = JSONObject()
             .put("type", "https")
@@ -192,6 +193,25 @@ object SingBoxConfigBuilder {
                     .put("server", CoreContract.Tags.block)
             )
         }
+        val siteServer = when (settings.siteTunnelMode) {
+            AppTunnelMode.Include -> CoreContract.Tags.remoteDns
+            AppTunnelMode.Exclude -> CoreContract.Android.localDnsTag
+            AppTunnelMode.All -> null
+        }
+        val hasSiteRules = tunneledSites.length() > 0 && siteServer != null
+        if (hasSiteRules) {
+            rules.put(
+                JSONObject()
+                    .put("domain_suffix", tunneledSites)
+                    .put("action", "route")
+                    .put("server", siteServer),
+            )
+        }
+        val finalServer = if (hasSiteRules && settings.siteTunnelMode == AppTunnelMode.Include) {
+            CoreContract.Android.localDnsTag
+        } else {
+            CoreContract.Tags.remoteDns
+        }
 
         return JSONObject()
             .put(
@@ -206,11 +226,16 @@ object SingBoxConfigBuilder {
                     .put(JSONObject(mapOf("tag" to CoreContract.Tags.block, "address" to "rcode://success")))
             )
             .put("rules", rules)
-            .put("final", CoreContract.Tags.remoteDns)
+            .put("final", finalServer)
             .put("strategy", CoreContract.Dns.strategy)
     }
 
-    private fun route(settings: AppSettings, filesDir: String, activeProfile: VpnProfile?): JSONObject {
+    private fun route(
+        settings: AppSettings,
+        filesDir: String,
+        activeProfile: VpnProfile?,
+        tunneledSites: JSONArray,
+    ): JSONObject {
         val rules = JSONArray()
             .put(
                 JSONObject()
@@ -233,10 +258,6 @@ object SingBoxConfigBuilder {
                     .put("outbound", CoreContract.Tags.block),
             )
         }
-        val tunneledSites = settings.tunneledSites
-            .filter(String::isNotBlank)
-            .sorted()
-            .toJsonArray()
         if (tunneledSites.length() > 0) {
             when (settings.siteTunnelMode) {
                 AppTunnelMode.Include -> rules.put(
@@ -501,6 +522,7 @@ object SingBoxConfigBuilder {
         val tls = JSONObject()
             .put("enabled", security.equals("tls", true) || security.equals("reality", true))
             .put("server_name", sni.ifBlank { server })
+            .put("insecure", allowInsecure)
             .put("utls", JSONObject().put("enabled", true).put("fingerprint", fingerprint))
 
         if (alpn.isNotEmpty()) tls.put("alpn", alpn.toJsonArray())

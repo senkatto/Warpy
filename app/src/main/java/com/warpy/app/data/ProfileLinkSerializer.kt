@@ -36,6 +36,7 @@ object ProfileLinkSerializer {
             query = commonV2RayQuery(profile) + listOf(
                 "flow" to profile.flow,
                 "packetEncoding" to profile.packetEncoding,
+                "insecure" to profile.allowInsecure.asQueryFlag(),
             ),
         )
     }

@@ -43,7 +43,7 @@ class ProfileLinkSerializerTest {
                 protocol = Protocol.Trojan,
                 server = "trojan.example.com",
                 port = 443,
-                password = "trojan-secret",
+                password = "trojan%2B+secret word",
                 security = "tls",
                 sni = "cdn.example.com",
                 transport = "ws",
@@ -137,6 +137,23 @@ class ProfileLinkSerializerTest {
             assertEquals(original.uuid, parsed.uuid)
             assertEquals(original.password, parsed.password)
         }
+    }
+
+    @Test
+    fun exportedVlessLinkPreservesOptInForInsecureTls() {
+        val profile = VpnProfile(
+            name = "VLESS TLS",
+            protocol = Protocol.Vless,
+            server = "example.com",
+            port = 443,
+            uuid = "00000000-0000-4000-8000-000000000001",
+            security = "tls",
+            allowInsecure = true,
+        )
+
+        val link = ProfileLinkSerializer.serialize(profile).getOrThrow()
+
+        assertTrue(ProfileParser.parse(link).getOrThrow().allowInsecure)
     }
 
     @Test

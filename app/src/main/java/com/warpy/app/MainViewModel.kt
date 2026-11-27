@@ -53,7 +53,6 @@ import okio.BufferedSink
 data class MainUiState(
     val vpnStartPending: Boolean = false,
     val settings: AppSettings = AppSettings(),
-    val importText: String = "",
     val diagnostics: Diagnostics = Diagnostics(),
     val commandError: String? = null,
     val pendingImportedProfileIndex: Int? = null,
@@ -117,9 +116,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var profileProbeJob: kotlinx.coroutines.Job? = null
     private var profileProbeCheckedAt = 0L
     private var profileProbeProfiles: List<VpnProfile> = emptyList()
+    private val pendingProfileProbeIndices = linkedSetOf<Int>()
 
     init {
         handler.post { regenerateConfig() }
+        viewModelScope.launch(Dispatchers.IO) { ProfileProbeRequest.deleteLegacySnapshots(application.cacheDir) }
     }
 
     fun setUiVisible(visible: Boolean) {
@@ -230,7 +231,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissUpdate() {
-        if (_state.value.update.stage == UpdateStage.Available) {
+        if (_state.value.update.stage in setOf(UpdateStage.Available, UpdateStage.Error)) {
             _state.value = _state.value.copy(update = UpdateUiState())
         }
     }
@@ -239,13 +240,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = _state.value
         val profiles = current.settings.profiles
         val requested = indices.filter { it in profiles.indices }.distinct()
-        if (requested.isEmpty() || profileProbeRequest != null) return
+        if (requested.isEmpty()) return
         val fresh = profiles == profileProbeProfiles &&
             SystemClock.elapsedRealtime() - profileProbeCheckedAt < PROFILE_PROBE_TTL_MS &&
             requested.all { index ->
                 current.profileProbes[index]?.status?.let { it != ProfileProbeStatus.Checking } == true
             }
         if (!force && fresh) return
+        val activeRequest = profileProbeRequest
+        if (activeRequest != null) {
+            pendingProfileProbeIndices.addAll(if (force) requested else requested - activeRequest.indices.toSet())
+            return
+        }
 
         val request = ProfileProbeRequest(profiles.toList(), requested)
         profileProbeRequest = request
@@ -257,16 +263,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         profileProbeJob = viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { request.writeSnapshot(getApplication<Application>().cacheDir) }
+                val snapshotKey = withContext(Dispatchers.IO) {
+                    request.writeSnapshot(getApplication<Application>().cacheDir)
+                }
                 if (profileProbeRequest?.id != request.id) return@launch
                 getApplication<Application>().startService(
                     Intent(getApplication(), ProfileProbeService::class.java)
                         .setAction(ProfileProbeService.ACTION_PROBE)
                         .putExtra(ProfileProbeService.EXTRA_REQUEST_ID, request.id)
+                        .putExtra(ProfileProbeService.EXTRA_SNAPSHOT_KEY, snapshotKey)
                         .putExtra(ProfileProbeService.EXTRA_INDICES, requested.toIntArray()),
                 )
                 delay(10_000L + ((requested.size + 3) / 4) * ProfileLatencyProbe.MAX_DURATION_MILLIS)
-                cancelProfileProbes()
+                cancelProfileProbes(clearQueue = false)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -302,14 +311,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             },
         )
+        if (pendingProfileProbeIndices.isNotEmpty()) {
+            val pending = pendingProfileProbeIndices.toList()
+            pendingProfileProbeIndices.clear()
+            refreshProfileProbes(pending, force = true)
+        }
     }
 
-    private fun cancelProfileProbes() {
+    private fun cancelProfileProbes(clearQueue: Boolean = true) {
+        if (clearQueue) pendingProfileProbeIndices.clear()
         val request = profileProbeRequest ?: return
-        finishProfileProbes(request.id)
         getApplication<Application>().stopService(
             Intent(getApplication(), ProfileProbeService::class.java),
         )
+        finishProfileProbes(request.id)
     }
 
     fun canInstallUpdates(): Boolean = updater.canRequestPackageInstalls()
@@ -340,57 +355,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun setImportText(value: String) {
-        _state.value = _state.value.copy(importText = value)
-    }
-
-    fun importProfile() {
-        importProfile(_state.value.importText)
-    }
-
-    fun importProfile(value: String): Boolean {
+    suspend fun importProfile(value: String): Result<Unit> {
         val trimmed = value.trim()
+        if (trimmed.isBlank()) return Result.failure(IllegalArgumentException("Буфер обмена пуст."))
         if (trimmed.startsWith("http://", ignoreCase = true)) {
-            fail("Подписка должна использовать HTTPS")
-            return false
+            return Result.failure(IllegalArgumentException("Подписка должна использовать HTTPS"))
         }
         if (trimmed.startsWith("https://", ignoreCase = true)) {
             val groupName = runCatching { subscriptionDisplayName(trimmed) }.getOrElse {
-                fail("Некорректная ссылка подписки")
-                return false
+                return Result.failure(IllegalArgumentException("Некорректная ссылка подписки"))
             }
-            _state.value = _state.value.copy(
-                commandError = null,
-            )
-            viewModelScope.launch(Dispatchers.IO) {
-                val result = SubscriptionFetcher.fetch(trimmed).fold(
-                    onSuccess = SubscriptionParser::parse,
-                    onFailure = { Result.failure(it) },
-                )
-                withContext(Dispatchers.Main) {
-                    result.onSuccess { parsed ->
-                        finishProfileImport(
-                            parsed.profiles.map { profile -> profile.copy(group = groupName) },
-                        )
-                    }.onFailure { err ->
-                        fail("Ошибка загрузки подписки: ${err.message}")
-                    }
-                }
+            val parsed = withContext(Dispatchers.IO) {
+                SubscriptionFetcher.fetch(trimmed).fold(SubscriptionParser::parse) { Result.failure(it) }
+            }.getOrElse { error ->
+                val reason = error.message ?: "Не удалось разобрать профили из подписки"
+                return Result.failure(IllegalArgumentException("Ошибка загрузки подписки: $reason"))
             }
-            return true
+            return finishProfileImport(parsed.profiles.map { it.copy(group = groupName) })
         }
 
-        val parsed = SubscriptionParser.parse(trimmed).getOrElse { error ->
-            fail(error.message ?: "Не удалось разобрать профили")
-            return false
-        }
-        finishProfileImport(parsed.profiles)
-        return true
+        val parsed = withContext(Dispatchers.Default) { SubscriptionParser.parse(trimmed) }
+            .getOrElse { return Result.failure(it) }
+        return finishProfileImport(parsed.profiles)
     }
 
-    private fun finishProfileImport(importedProfiles: List<VpnProfile>) {
+    private fun finishProfileImport(importedProfiles: List<VpnProfile>): Result<Unit> {
         val current = _state.value
-        val merged = mergeImportedProfiles(current.settings.profiles, importedProfiles) ?: return
+        val merged = mergeImportedProfiles(current.settings.profiles, importedProfiles)
+            ?: return Result.failure(IllegalArgumentException("Не удалось разобрать профили из подписки"))
         val wasRunning = current.diagnostics.status == VpnStatus.Connected ||
             current.diagnostics.status == VpnStatus.Connecting ||
             com.warpy.app.vpn.WarpyService.shouldBeRunning(getApplication())
@@ -398,14 +390,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             profiles = merged.profiles,
             activeProfileIndex = if (wasRunning) current.settings.activeProfileIndex else merged.importedIndex,
         )
-        if (!updateSettings(nextSettings)) return
+        if (!updateSettings(nextSettings, reportFailure = false)) {
+            return Result.failure(IllegalStateException("Не удалось сохранить настройки"))
+        }
         _state.value = _state.value.copy(
-            importText = "",
             commandError = null,
             pendingImportedProfileIndex = merged.importedIndex.takeIf { wasRunning },
             autoConnectImportedProfileIndex = merged.importedIndex.takeUnless { wasRunning },
         )
         regenerateConfig()
+        return Result.success(Unit)
     }
 
     fun dismissImportedProfilePrompt() {
@@ -445,7 +439,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         if (!updateSettings(settings)) return
         _state.value = _state.value.copy(
-            importText = "",
             diagnostics = _state.value.diagnostics.copy(
                 runtimeProfileIndex = current.diagnostics.runtimeProfileIndex
                     .takeIf { runtimeAction == ProfileRemovalRuntimeAction.Keep },
@@ -797,12 +790,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return _state.value.diagnostics.generatedConfig
     }
 
-    private fun updateSettings(settings: AppSettings): Boolean {
+    private fun updateSettings(settings: AppSettings, reportFailure: Boolean = true): Boolean {
         val normalizedSettings = settings.copy(
             activeProfileIndex = settings.activeProfileIndex.coerceIn(0, settings.profiles.lastIndex.coerceAtLeast(0))
         )
         if (!store.save(normalizedSettings)) {
-            fail("Не удалось сохранить настройки")
+            if (reportFailure) fail("Не удалось сохранить настройки")
             return false
         }
         applySettingsSnapshot(normalizedSettings)

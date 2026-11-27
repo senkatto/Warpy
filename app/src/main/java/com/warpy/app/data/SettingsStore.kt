@@ -15,7 +15,7 @@ import org.json.JSONObject
 import java.util.Locale
 
 private const val PROFILES_SCHEMA_VERSION_KEY = "profilesSchemaVersion"
-private const val PROFILES_SCHEMA_VERSION = 5
+private const val PROFILES_SCHEMA_VERSION = 6
 private const val PROFILES_JSON_KEY = "profilesJson"
 private const val PROFILES_JSON_BACKUP_KEY = "profilesJsonBackup"
 
@@ -69,8 +69,11 @@ internal fun migrateProfilesForSchema(
     storedSchemaVersion: Int,
 ): List<VpnProfile> {
     if (storedSchemaVersion >= PROFILES_SCHEMA_VERSION) return profiles
-    if (storedSchemaVersion <= 3) return profiles
+    val grouped = if (storedSchemaVersion == 4) restoreLegacyProfileGroups(profiles) else profiles
+    return grouped.map(ProfileParser::restoreLegacyTrojanPassword)
+}
 
+private fun restoreLegacyProfileGroups(profiles: List<VpnProfile>): List<VpnProfile> {
     val vlessGroups = profiles
         .filter { it.protocol == Protocol.Vless && it.uuid.isNotBlank() }
         .groupBy { it.uuid }
@@ -137,8 +140,14 @@ class SettingsStore internal constructor(
         val parsed = storedSnapshot.profiles.orEmpty()
         val storedSchemaVersion = prefs.getInt(PROFILES_SCHEMA_VERSION_KEY, 0)
         val hasStoredSnapshot = storedSnapshot.profiles != null
+        val snapshotSchemaVersion = if (storedSnapshot.source == ProfilesSnapshotSource.Backup) {
+            // A backup can predate the schema version recorded for the primary snapshot.
+            storedSchemaVersion.coerceAtMost(PROFILES_SCHEMA_VERSION - 1)
+        } else {
+            storedSchemaVersion
+        }
         val migratedParsed = if (hasStoredSnapshot) {
-            migrateProfilesForSchema(parsed, storedSchemaVersion)
+            migrateProfilesForSchema(parsed, snapshotSchemaVersion)
         } else {
             parsed
         }
@@ -158,7 +167,7 @@ class SettingsStore internal constructor(
             }
         }
 
-        if (hasStoredSnapshot && storedSchemaVersion < PROFILES_SCHEMA_VERSION) {
+        if (hasStoredSnapshot && (storedSchemaVersion < PROFILES_SCHEMA_VERSION || migratedParsed != parsed)) {
             if (writeProfiles(migratedParsed)) {
                 prefs.edit()
                     .putInt(PROFILES_SCHEMA_VERSION_KEY, PROFILES_SCHEMA_VERSION)

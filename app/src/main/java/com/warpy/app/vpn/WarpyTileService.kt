@@ -23,7 +23,9 @@ class WarpyTileService : TileService() {
         super.onStartListening()
         registerStatusReceiver()
         refreshTile()
-        startService(Intent(this, WarpyService::class.java).setAction(WarpyService.ACTION_QUERY_STATUS))
+        executeVpnServiceLaunch(launch = {
+            startService(Intent(this, WarpyService::class.java).setAction(WarpyService.ACTION_QUERY_STATUS))
+        })
     }
 
     override fun onStopListening() {
@@ -35,14 +37,14 @@ class WarpyTileService : TileService() {
     override fun onClick() {
         super.onClick()
         unlockAndRun {
-            if (WarpyService.isActiveOrStarting(this) || WarpyService.shouldBeRunning(this)) {
-                startService(Intent(this, WarpyService::class.java).setAction(WarpyService.ACTION_STOP))
+            val result = if (WarpyService.isActiveOrStarting(this) || WarpyService.shouldBeRunning(this)) {
+                executeVpnServiceLaunch(launch = {
+                    startService(Intent(this, WarpyService::class.java).setAction(WarpyService.ACTION_STOP))
+                })
             } else {
-                when (VpnStartHelper.startFromSavedState(this)) {
-                    VpnLaunchResult.Started -> Unit
-                    else -> openApp()
-                }
+                VpnStartHelper.startFromSavedState(this)
             }
+            if (result != VpnLaunchResult.Started) openApp()
             refreshTile()
         }
     }
@@ -51,9 +53,8 @@ class WarpyTileService : TileService() {
         if (statusReceiver != null) return
         statusReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                val status = intent.getStringExtra(WarpyService.EXTRA_STATUS)
-                qsTile?.state = if (WarpyService.isActiveStatus(status)) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-                qsTile?.updateTile()
+                val status = intent.getStringExtra(WarpyService.EXTRA_STATUS) ?: return
+                refreshTile(status)
             }
         }
         val filter = IntentFilter(WarpyService.ACTION_STATUS)
@@ -65,9 +66,8 @@ class WarpyTileService : TileService() {
         )
     }
 
-    private fun refreshTile() {
-        val publication = WarpyService.currentSessionPublication(this)
-        val active = WarpyService.isActiveStatus(publication.status.wireValue)
+    private fun refreshTile(status: String = WarpyService.currentSessionPublication(this).status.wireValue) {
+        val active = WarpyService.isActiveStatus(status)
         val language = runCatching { SettingsStore(this).load().language }.getOrNull()
         qsTile?.apply {
             label = getString(R.string.quick_tile_label)

@@ -22,6 +22,7 @@ import kotlinx.coroutines.withTimeout
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class VpnSessionRuntimeTest {
     @Test
@@ -635,6 +636,50 @@ class VpnSessionRuntimeTest {
                 listOf("cancel:1", "stop:1", "start:2:profile_0", "validate:2:Recovery"),
                 operations.calls,
             )
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `temporary startup error after handoff retries while mobile network remains available`() = runBlocking {
+        var starts = 0
+        val operations = FakeOperations(networkAvailable = true, start = {
+            if (++starts == 2) throw IOException("Network is unreachable")
+        })
+        val runtime = newRuntime(this, operations)
+        try {
+            runtime.dispatch(VpnSessionEvent.StartRequested("profile_0"))
+            awaitState(runtime, VpnState.Connected)
+
+            runtime.dispatch(VpnSessionEvent.UpstreamChanged(true))
+            awaitCall(operations, "start:3:profile_0")
+            awaitState(runtime, VpnState.Connected)
+
+            assertEquals(3, starts)
+            assertEquals("validate:3:Recovery", operations.calls.last())
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun `failed readiness on replacement tunnel retries without resetting the same core`() = runBlocking {
+        var validations = 0
+        val operations = FakeOperations(networkAvailable = true, validation = {
+            SessionValidationResult(succeeded = ++validations != 2, recoverable = true)
+        })
+        val runtime = newRuntime(this, operations)
+        try {
+            runtime.dispatch(VpnSessionEvent.StartRequested("profile_0"))
+            awaitState(runtime, VpnState.Connected)
+
+            runtime.dispatch(VpnSessionEvent.UpstreamChanged(true))
+            awaitCall(operations, "start:3:profile_0")
+            awaitState(runtime, VpnState.Connected)
+
+            assertEquals(3, validations)
+            assertTrue(operations.calls.none { it.startsWith("recover:") })
         } finally {
             runtime.close()
         }

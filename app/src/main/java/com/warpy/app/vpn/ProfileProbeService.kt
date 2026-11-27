@@ -65,13 +65,21 @@ class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
         if (intent?.action != ACTION_PROBE) return START_NOT_STICKY
         val indices = intent.getIntArrayExtra(EXTRA_INDICES)?.toList().orEmpty()
         val requestId = intent.getStringExtra(EXTRA_REQUEST_ID) ?: return START_NOT_STICKY
-        scope.launch { probeMutex.withLock { runProbe(startId, requestId, indices) } }
+        val snapshotKey = intent.getByteArrayExtra(EXTRA_SNAPSHOT_KEY)
+        intent.removeExtra(EXTRA_SNAPSHOT_KEY)
+        scope.launch { probeMutex.withLock { runProbe(startId, requestId, indices, snapshotKey) } }
         return START_NOT_STICKY
     }
 
-    private suspend fun runProbe(startId: Int, requestId: String, requestedIndices: List<Int>) {
+    private suspend fun runProbe(
+        startId: Int,
+        requestId: String,
+        requestedIndices: List<Int>,
+        snapshotKey: ByteArray?,
+    ) {
         try {
-            val settings = AppSettings(profiles = ProfileProbeRequest.readSnapshot(cacheDir, requestId))
+            val profiles = ProfileProbeRequest.readSnapshot(cacheDir, requestId, requireNotNull(snapshotKey))
+            val settings = AppSettings(profiles = profiles)
             val indices = requestedIndices.filter { it in settings.profiles.indices }.distinct()
             if (indices.isEmpty()) return
             setupCore()
@@ -200,6 +208,7 @@ class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
         const val EXTRA_DELAY_MS = "delay_ms"
         const val EXTRA_INDICES = "profile_indices"
         const val EXTRA_REQUEST_ID = "request_id"
+        const val EXTRA_SNAPSHOT_KEY = "snapshot_key"
         private const val MAX_CONCURRENT_PROBES = 4
         private const val TAG = "WarpyProfileProbe"
     }

@@ -20,6 +20,18 @@ import okhttp3.mockwebserver.SocketPolicy
 
 class TunnelValidatorTest {
     @Test
+    fun `tunnel validation tries Cloudflare before the Google fallback`() {
+        val defaults = TunnelValidationRequest(
+            proxy = LocalProxyConfig(port = 1234, username = "warpy", password = "test"),
+            maxAttempts = 1,
+            connectTimeoutMillis = 1000,
+            readTimeoutMillis = 1000,
+        )
+        assertEquals("https://cp.cloudflare.com/generate_204", defaults.url)
+        assertEquals(listOf("https://www.gstatic.com/generate_204"), defaults.fallbackUrls)
+    }
+
+    @Test
     fun `login page or redirect is not confirmation of tunnel health`() = runBlocking {
         MockWebServer().use { proxy ->
             proxy.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "http://portal.test/"))

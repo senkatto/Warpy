@@ -33,6 +33,17 @@ object ProfileParser {
         }
     }
 
+    internal fun restoreLegacyTrojanPassword(profile: VpnProfile): VpnProfile {
+        if (profile.protocol != Protocol.Trojan || !profile.raw.startsWith("trojan://", ignoreCase = true)) {
+            return profile
+        }
+        val original = parse(profile.raw).getOrNull() ?: return profile
+        if (original.server != profile.server || original.port != profile.port ||
+            original.password == profile.password || decodeSecret(original.password) != profile.password
+        ) return profile
+        return profile.copy(password = original.password)
+    }
+
     private fun extractProfileLink(raw: String): String {
         val value = raw.trim()
         if (
@@ -175,7 +186,7 @@ object ProfileParser {
             protocol = Protocol.Trojan,
             server = server,
             port = port,
-            password = decodeSecret(uri.userInfo),
+            password = uri.userInfo.orEmpty(),
             security = uri.getQueryParameter("security").orEmpty(),
             sni = uri.getQueryParameter("sni") ?: uri.getQueryParameter("peer").orEmpty(),
             flow = uri.getQueryParameter("flow").orEmpty(),

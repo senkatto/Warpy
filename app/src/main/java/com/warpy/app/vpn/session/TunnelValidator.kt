@@ -2,25 +2,34 @@ package com.warpy.app.vpn.session
 
 import com.warpy.app.vpn.LocalProxyConfig
 import com.warpy.app.vpn.awaitStatusCode
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
 internal data class TunnelValidationRequest(
-    val proxy: LocalProxyConfig,
+    val proxy: LocalProxyConfig?,
     val maxAttempts: Int,
     val connectTimeoutMillis: Int,
     val readTimeoutMillis: Int,
     val retryDelayMillis: Long = 750L,
     val url: String = DEFAULT_TUNNEL_VALIDATION_URL,
     val fallbackUrls: List<String> = listOf(DEFAULT_TUNNEL_VALIDATION_FALLBACK_URL),
+    val vpnNetwork: VpnProbeNetwork? = null,
+)
+
+internal data class VpnProbeNetwork(
+    val socketFactory: SocketFactory,
+    val resolve: (String) -> List<InetAddress>,
 )
 
 internal data class TunnelValidationAttempt(
@@ -40,6 +49,34 @@ internal fun interface TunnelValidator {
     suspend fun validate(request: TunnelValidationRequest): TunnelValidationResult
 }
 
+internal data class SessionPathChecks(
+    val proxy: TunnelValidationResult?,
+    val vpn: TunnelValidationResult?,
+) {
+    val failedPath: String?
+        get() = when {
+            proxy?.isValid == false -> "local proxy"
+            vpn?.isValid != true -> "Android VPN data path"
+            else -> null
+        }
+
+    val isValid: Boolean get() = failedPath == null
+}
+
+internal suspend fun TunnelValidator.validateSession(
+    request: TunnelValidationRequest,
+    vpnNetwork: VpnProbeNetwork?,
+): SessionPathChecks {
+    if (vpnNetwork == null) return SessionPathChecks(null, null)
+    val proxy = validate(request)
+    val vpn = if (proxy.isValid) {
+        validate(request.copy(proxy = null, vpnNetwork = vpnNetwork))
+    } else {
+        null
+    }
+    return SessionPathChecks(proxy, vpn)
+}
+
 internal class HttpTunnelValidator : TunnelValidator {
     override suspend fun validate(request: TunnelValidationRequest): TunnelValidationResult {
         require(request.maxAttempts > 0) { "maxAttempts must be positive" }
@@ -48,18 +85,26 @@ internal class HttpTunnelValidator : TunnelValidator {
         val validationUrls = (listOf(request.url) + request.fallbackUrls).distinct()
         require(validationUrls.isNotEmpty()) { "at least one validation URL is required" }
 
-        val authorization = request.proxy.basicAuthorization()
-        val proxy = Proxy(
-            Proxy.Type.HTTP,
-            InetSocketAddress("127.0.0.1", request.proxy.port),
-        )
-        val client = OkHttpClient.Builder()
-            .proxy(proxy)
-            .proxyAuthenticator { _, response ->
-                response.request.newBuilder()
-                    .header("Proxy-Authorization", authorization)
-                    .build()
-            }
+        val proxy = request.proxy
+        val network = request.vpnNetwork
+        require((proxy != null) xor (network != null)) { "A probe must use exactly one network path" }
+        val builder = OkHttpClient.Builder()
+        if (proxy != null) {
+            val authorization = proxy.basicAuthorization()
+            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxy.port)))
+                .proxyAuthenticator { _, response ->
+                    response.request.newBuilder()
+                        .header("Proxy-Authorization", authorization)
+                        .build()
+                }
+        } else if (network != null) {
+            builder.proxy(Proxy.NO_PROXY)
+                .socketFactory(network.socketFactory)
+                .dns(object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> = network.resolve(hostname)
+                })
+        }
+        val client = builder
             .connectTimeout(request.connectTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
             .readTimeout(request.readTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)
             .callTimeout(

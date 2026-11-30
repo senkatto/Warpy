@@ -52,6 +52,7 @@ import com.warpy.app.vpn.session.TunnelValidationRequest
 import com.warpy.app.vpn.session.TunnelValidator
 import com.warpy.app.vpn.session.UdpDnsExchanger
 import com.warpy.app.vpn.session.ValidationReason
+import com.warpy.app.vpn.session.VpnProbeNetwork
 import com.warpy.app.vpn.session.VpnSessionEvent
 import com.warpy.app.vpn.session.VpnSessionOperations
 import com.warpy.app.vpn.session.VpnSessionReducer
@@ -61,6 +62,7 @@ import com.warpy.app.vpn.session.VpnSessionPublication
 import com.warpy.app.vpn.session.VpnSessionPublicationCodec
 import com.warpy.app.vpn.session.PublishedVpnStatus
 import com.warpy.app.vpn.session.toPublication
+import com.warpy.app.vpn.session.validateSession
 import com.hiddify.core.libbox.CommandClientHandler
 import com.hiddify.core.libbox.CommandClientOptions
 import com.hiddify.core.libbox.CommandServer
@@ -531,7 +533,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             val initialNetwork = findUpstreamNetwork()
             registerStabilityWatchersInternal()
             val network = findUpstreamNetwork() ?: initialNetwork ?: throw IOException("No physical network available")
-            upstreamNetwork = network
+            updateUpstreamNetwork(network)
             lastUpstreamIdentity = connectivity.getNetworkCapabilities(network)?.let { capabilities ->
                 PhysicalNetworkState(
                     network = network,
@@ -623,28 +625,35 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         readTimeoutMillis: Int = INITIAL_PROBE_TIMEOUT_MS,
     ): Boolean = probeMutex.withLock {
         lastProbeFailure = null
-        if (!hasActiveVpnTunnel()) {
+        val vpnNetwork = activeVpnNetwork()
+        if (vpnNetwork == null) {
             lastProbeFailure = "Android VPN interface is unavailable"
             return false
         }
         val proxyConfig = localProxyConfig ?: return false
-        val result = tunnelValidator.validate(
+        val result = tunnelValidator.validateSession(
             TunnelValidationRequest(
                 proxy = proxyConfig,
                 maxAttempts = maxRetries,
                 connectTimeoutMillis = connectTimeoutMillis,
                 readTimeoutMillis = readTimeoutMillis,
             ),
+            VpnProbeNetwork(vpnNetwork.socketFactory) { host -> vpnNetwork.getAllByName(host).toList() },
         )
-        result.attempts.forEachIndexed { index, attempt ->
-            if (attempt.statusCode != null) {
-                Log.i(TAG, "Honest probe response on attempt ${index + 1}, code=${attempt.statusCode}")
-            } else if (attempt.failure != null) {
-                Log.w(TAG, "Honest probe failed on attempt ${index + 1}: ${attempt.failure}")
+        for ((path, validation) in listOf("proxy" to result.proxy, "tun" to result.vpn)) {
+            validation?.attempts?.forEachIndexed { index, attempt ->
+                if (attempt.statusCode != null) {
+                    Log.i(TAG, "Honest probe response on attempt ${index + 1}, code=${attempt.statusCode}, path=$path")
+                } else if (attempt.failure != null) {
+                    Log.w(TAG, "Honest probe failed on attempt ${index + 1}, path=$path: ${attempt.failure}")
+                }
             }
         }
-        lastProbeFailure = result.lastFailure?.let(::stripAnsi)
-        result.isValid && hasActiveVpnTunnel()
+        lastProbeFailure = result.failedPath?.let { path ->
+            val detail = (result.vpn ?: result.proxy)?.lastFailure ?: "no HTTP 204 response"
+            "$path: ${stripAnsi(detail)}"
+        }
+        result.isValid && vpnNetwork == activeVpnNetwork()
     }
 
     private fun stopCore(clearSavedConfig: Boolean = false, startId: Int? = null) {
@@ -805,7 +814,10 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         resources.screenReceiver?.let { runCatching { unregisterReceiver(it) } }
         resources.networkMonitor?.stop()
         upstreamNetwork = null
-        if (removeForeground) lastUpstreamIdentity = null
+        if (removeForeground) {
+            lastUpstreamIdentity = null
+            connectivity.bindProcessToNetwork(null)
+        }
         setActiveOutboundTag(null)
         if (removeForeground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -860,6 +872,11 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun updateUpstreamNetwork(network: Network) {
+        // Management sockets historically use the physical network. Only the
+        // explicit data-path probe is bound to the VPN network.
+        if (!connectivity.bindProcessToNetwork(network)) {
+            throw IOException("Could not bind Warpy to the physical network")
+        }
         upstreamNetwork = network
         runCatching { setUnderlyingNetworks(arrayOf(network)) }
             .onFailure { Log.w(TAG, "failed to set VPN underlying network", it) }
@@ -1233,7 +1250,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         return ConnectionRecoveryResult.Succeeded(runtimeTag)
     }
 
-    private fun hasActiveVpnTunnel(): Boolean {
+    private fun activeVpnNetwork(): Network? {
         val descriptorValid = synchronized(coreResourceLock) {
             tun?.let { descriptor ->
                 runCatching {
@@ -1241,14 +1258,16 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 }.getOrDefault(false)
             } == true
         }
-        if (!descriptorValid) return false
+        if (!descriptorValid) return null
 
-        return connectivity.allNetworks.any { network ->
+        return connectivity.allNetworks.firstOrNull { network ->
             connectivity.getNetworkCapabilities(network)
                 ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true &&
                 !connectivity.getLinkProperties(network)?.interfaceName.isNullOrBlank()
         }
     }
+
+    private fun hasActiveVpnTunnel(): Boolean = activeVpnNetwork() != null
 
     private suspend fun probeForRecovery(): Boolean = runConnectionProbe(
         maxRetries = RECOVERY_PROBE_RETRIES,
@@ -1457,13 +1476,11 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 .distinct()
 
             if (includePackages.isNotEmpty()) {
-                includePackages.forEach {
+                (includePackages + packageName).forEach {
                     runCatching { builder.addAllowedApplication(it) }
                         .onFailure { error -> if (error is NameNotFoundException) Log.w(TAG, "missing app $it") }
                 }
             } else {
-                runCatching { builder.addDisallowedApplication(packageName) }
-                    .onFailure { error -> Log.w(TAG, "cannot exclude own package from VPN", error) }
                 excludePackages.forEach {
                     runCatching { builder.addDisallowedApplication(it) }
                         .onFailure { error -> if (error is NameNotFoundException) Log.w(TAG, "missing app $it") }
@@ -1897,23 +1914,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun findUpstreamNetwork(): Network? {
         networkMonitor?.let { return it.currentState()?.network }
-        return connectivity.allNetworks
-            .mapNotNull { network ->
-                val caps = connectivity.getNetworkCapabilities(network) ?: return@mapNotNull null
-                val state = PhysicalNetworkState(network, caps, connectivity.getLinkProperties(network))
-                (network to caps).takeIf { state.isCandidate() }
-            }
-            .maxByOrNull { (network, caps) ->
-                physicalNetworkPriority(
-                    isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-                    hasEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
-                    hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
-                    hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
-                    isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
-                    isCurrent = network == upstreamNetwork,
-                )
-            }
-            ?.first
+        return selectPhysicalNetwork(connectivity, upstreamNetwork)
     }
 
     private fun updateDefaultInterface(network: Network? = null) {

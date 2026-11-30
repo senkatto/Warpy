@@ -3,8 +3,12 @@ package com.warpy.app
 import com.warpy.app.vpn.LocalProxyConfig
 import com.warpy.app.vpn.session.HttpTunnelValidator
 import com.warpy.app.vpn.session.TunnelValidationRequest
+import com.warpy.app.vpn.session.VpnProbeNetwork
+import com.warpy.app.vpn.session.validateSession
+import java.net.InetAddress
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import kotlin.system.measureTimeMillis
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -19,6 +23,41 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 
 class TunnelValidatorTest {
+    @Test
+    fun `healthy local proxy cannot hide a broken Android VPN data path`() = runBlocking {
+        MockWebServer().use { proxy ->
+            MockWebServer().use { tun ->
+                proxy.enqueue(MockResponse().setResponseCode(204))
+                tun.enqueue(MockResponse().setResponseCode(503))
+                proxy.start()
+                tun.start()
+
+                val result = HttpTunnelValidator().validateSession(
+                    request(proxy.port).copy(url = "http://probe.warpy.test:${tun.port}/generate_204"),
+                    VpnProbeNetwork(SocketFactory.getDefault()) { listOf(InetAddress.getLoopbackAddress()) },
+                )
+
+                assertFalse(result.isValid)
+                assertEquals("Android VPN data path", result.failedPath)
+                assertEquals(1, proxy.requestCount)
+                val requestOnTun = checkNotNull(tun.takeRequest(1, TimeUnit.SECONDS))
+                assertEquals("/generate_204", requestOnTun.path)
+                assertEquals(null, requestOnTun.getHeader("Proxy-Authorization"))
+            }
+        }
+    }
+
+    @Test
+    fun `missing Android VPN network does not fall back to the default network`() = runBlocking {
+        MockWebServer().use { proxy ->
+            proxy.start()
+            val result = HttpTunnelValidator().validateSession(request(proxy.port), null)
+            assertFalse(result.isValid)
+            assertEquals("Android VPN data path", result.failedPath)
+            assertEquals(0, proxy.requestCount)
+        }
+    }
+
     @Test
     fun `tunnel validation tries Cloudflare before the Google fallback`() {
         val defaults = TunnelValidationRequest(

@@ -190,6 +190,25 @@ internal class DefaultNetworkMonitor(
     }
 }
 
+internal fun selectPhysicalNetwork(connectivity: ConnectivityManager, current: Network? = null): Network? =
+    connectivity.allNetworks
+        .mapNotNull { network ->
+            val caps = connectivity.getNetworkCapabilities(network) ?: return@mapNotNull null
+            PhysicalNetworkState(network, caps, connectivity.getLinkProperties(network))
+                .takeIf { it.isCandidate() }
+        }
+        .maxByOrNull { (network, caps) ->
+            physicalNetworkPriority(
+                isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                hasEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                isCurrent = network == current,
+            )
+        }
+        ?.network
+
 internal fun PhysicalNetworkState.isCandidate(isBlocked: Boolean = false): Boolean =
     !linkProperties?.interfaceName.isNullOrBlank() && isHandoverCandidatePhysicalNetwork(
         hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),

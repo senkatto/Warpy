@@ -309,7 +309,14 @@ object SingBoxConfigBuilder {
             .put("server_port", port)
             .put("uuid", uuid)
             .put("flow", flow.takeIf { it.isNotBlank() })
-            .put("packet_encoding", packetEncoding.ifBlank { "xudp" })
+            .put(
+                "packet_encoding",
+                when (packetEncoding.trim().lowercase()) {
+                    "none" -> "" // sing-box uses an explicit empty string to disable packet encoding.
+                    "packetaddr" -> "packetaddr"
+                    else -> "xudp"
+                },
+            )
             .put("tls", tlsForVless())
             .apply {
                 if (multiplex) {

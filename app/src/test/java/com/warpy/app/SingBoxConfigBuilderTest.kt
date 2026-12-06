@@ -297,6 +297,34 @@ class SingBoxConfigBuilderTest {
     }
 
     @Test
+    fun `vless import preserves disabled packet encoding in browser only mode`() {
+        val vless = ProfileParser.parse(
+            "vless://00000000-0000-4000-8000-000000000001@vless.example.com:443" +
+                "?security=tls&type=ws&packetEncoding=none",
+        ).getOrThrow()
+        val settings = AppSettings(
+            profiles = listOf(vless),
+            appTunnelMode = AppTunnelMode.Include,
+            tunneledApps = setOf("com.android.chrome"),
+        )
+        val config = JSONObject(SingBoxConfigBuilder.build(settings))
+
+        assertEquals("", config.getJSONArray("outbounds").getJSONObject(0).getString("packet_encoding"))
+    }
+
+    @Test
+    fun `vless falls back to xudp for unrecognized packet encoding`() {
+        val vless = profile.copy(
+            protocol = Protocol.Vless,
+            uuid = "00000000-0000-4000-8000-000000000001",
+            packetEncoding = "unsupported",
+        )
+        val config = JSONObject(SingBoxConfigBuilder.build(AppSettings(profiles = listOf(vless))))
+
+        assertEquals("xudp", config.getJSONArray("outbounds").getJSONObject(0).getString("packet_encoding"))
+    }
+
+    @Test
     fun `hysteria2 preserves explicit alpn instead of forcing h3`() {
         val explicitAlpn = profile.copy(alpn = listOf("h3", "hy2"))
         val tls = JSONObject(SingBoxConfigBuilder.build(AppSettings(profiles = listOf(explicitAlpn))))

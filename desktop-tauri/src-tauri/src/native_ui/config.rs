@@ -5,6 +5,9 @@ use base64::{
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+pub(super) const ONLY_APPS_EMPTY: &str = "ONLY_APPS_EMPTY";
+pub(super) const ONLY_SITES_EMPTY: &str = "ONLY_SITES_EMPTY";
+
 pub(super) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
@@ -296,17 +299,25 @@ fn outbound(p: &Value, tag: &str) -> Result<Value, String> {
     match protocol {
         "vless" | "vmess" => {
             v["uuid"] = p["uuid"].clone();
+            // The core panics on literal "none" for VLESS and rejects it for VMess.
+            match text(p, "packetEncoding")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "none" => v["packet_encoding"] = "".into(),
+                "packetaddr" => v["packet_encoding"] = "packetaddr".into(),
+                "xudp" => v["packet_encoding"] = "xudp".into(),
+                _ if protocol == "vless" => v["packet_encoding"] = "xudp".into(),
+                _ => {}
+            }
             if protocol == "vless" {
                 if !text(p, "flow").is_empty() {
                     v["flow"] = p["flow"].clone();
                 }
-                v["packet_encoding"] = fallback(p, "packetEncoding", "xudp").into();
             } else {
                 v["security"] = fallback(p, "encryption", "auto").into();
                 v["alter_id"] = number(p, "alterId").into();
-                if !text(p, "packetEncoding").is_empty() {
-                    v["packet_encoding"] = p["packetEncoding"].clone();
-                }
             }
         }
         "trojan" => v["password"] = p["uuid"].clone(),
@@ -318,6 +329,7 @@ fn outbound(p: &Value, tag: &str) -> Result<Value, String> {
             }
             let ports = list(text(p, "serverPorts"));
             if !ports.is_empty() {
+                v.as_object_mut().unwrap().remove("server_port");
                 v["server_ports"] = json!(ports);
                 v["hop_interval"] = fallback(p, "hopInterval", "10s").into();
                 if !text(p, "hopIntervalMax").is_empty() {
@@ -443,12 +455,18 @@ pub(super) fn clean_domains(v: &Value) -> Vec<String> {
         .filter_map(|v| v.as_str())
         .map(|v| {
             let v = v.trim().to_lowercase();
-            v.trim_start_matches("https://")
+            let host = v
+                .trim_start_matches("https://")
                 .trim_start_matches("http://")
                 .split(['/', ':'])
                 .next()
-                .unwrap_or("")
-                .to_string()
+                .unwrap_or("");
+            if !host.is_ascii() {
+                if let Ok(url::Host::Domain(ascii)) = url::Host::parse(host) {
+                    return ascii;
+                }
+            }
+            host.to_string()
         })
         .filter(|v| !v.is_empty() && seen.insert(v.clone()))
         .collect()
@@ -469,6 +487,9 @@ pub(super) fn selectable(
     let flow = &assets["flowDomains"];
     let suffix = &assets["flowSuffixes"];
     let ads = &assets["ads"];
+    // WFP cannot grant a domain-based bypass outside the tunnel.
+    let automatic_bypass = !yes(settings, "killSwitch");
+    let direct_zones = ["ru", "xn--p1ai", "su"];
     let raw_sites = clean_domains(&settings["sitesList"]);
     let sites: Vec<_> = raw_sites
         .into_iter()
@@ -485,6 +506,9 @@ pub(super) fn selectable(
                         })
         })
         .collect();
+    if text(settings, "sitesMode") == "only" && sites.is_empty() {
+        return Err(ONLY_SITES_EMPTY.to_string());
+    }
     let mut dns_rules = Vec::new();
     if !is_ip(text(p, "host")) {
         dns_rules.push(json!({"domain":[text(p,"host")],"action":"route","server":"local-dns"}));
@@ -495,7 +519,13 @@ pub(super) fn selectable(
     if !sites.is_empty() && matches!(text(settings, "sitesMode"), "bypass" | "only") {
         dns_rules.insert(0,json!({"domain_suffix":sites,"action":"route","server":if text(settings,"sitesMode")=="only"{"remote"}else{"local-dns"}}));
     }
-    dns_rules.extend([json!({"domain":flow,"domain_suffix":suffix,"query_type":["A","AAAA"],"action":"route","server":"flow-dns"}),json!({"domain":flow,"domain_suffix":suffix,"query_type":["HTTPS"],"action":"predefined","rcode":"NOERROR"}),json!({"domain_suffix":["ru","xn--p1ai","su"],"query_type":["A","AAAA"],"action":"route","server":"flow-dns"}),json!({"domain_suffix":["ru","xn--p1ai","su"],"query_type":["HTTPS"],"action":"predefined","rcode":"NOERROR"})]);
+    dns_rules.extend([json!({"domain":flow,"domain_suffix":suffix,"query_type":["A","AAAA"],"action":"route","server":"flow-dns"}),json!({"domain":flow,"domain_suffix":suffix,"query_type":["HTTPS"],"action":"predefined","rcode":"NOERROR"})]);
+    if automatic_bypass {
+        dns_rules.extend([
+            json!({"domain_suffix":direct_zones,"query_type":["A","AAAA"],"action":"route","server":"flow-dns"}),
+            json!({"domain_suffix":direct_zones,"query_type":["HTTPS"],"action":"predefined","rcode":"NOERROR"}),
+        ]);
+    }
     let mut hosts: HashSet<String> = dns_rules
         .iter()
         .flat_map(|r| {
@@ -557,8 +587,9 @@ pub(super) fn selectable(
     if yes(settings, "lan") {
         rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}));
     }
-    rules
-        .push(json!({"domain_suffix":["ru","xn--p1ai","su"],"action":"route","outbound":"direct"}));
+    if automatic_bypass && text(settings, "sitesMode") != "only" {
+        rules.push(json!({"domain_suffix":direct_zones,"action":"route","outbound":"direct"}));
+    }
     let mut final_route = "proxy";
     let mut apps = HashSet::new();
     let apps: Vec<_> = settings["appsList"]
@@ -569,6 +600,9 @@ pub(super) fn selectable(
         .map(str::trim)
         .filter(|v| !v.is_empty() && apps.insert(v.to_string()))
         .collect();
+    if text(settings, "appsMode") == "only" && apps.is_empty() {
+        return Err(ONLY_APPS_EMPTY.to_string());
+    }
     for (mode, values, key) in [
         (text(settings, "appsMode"), json!(apps), "process_name"),
         (text(settings, "sitesMode"), json!(sites), "domain_suffix"),
@@ -594,6 +628,9 @@ pub(super) fn selectable(
                 final_route = "direct";
             }
         }
+    }
+    if automatic_bypass && text(settings, "sitesMode") == "only" {
+        rules.push(json!({"domain_suffix":direct_zones,"action":"route","outbound":"direct"}));
     }
     let tags: Vec<_> = (1..=profiles.len())
         .map(|i| format!("profile-{i}"))
@@ -981,6 +1018,94 @@ pub(super) fn share_link(p: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_packet_encoding_is_safe_for_the_embedded_core() {
+        for protocol in ["vless", "vmess"] {
+            for (input, expected) in [
+                ("none", ""),
+                (" PacketAddr ", "packetaddr"),
+                ("XUDP", "xudp"),
+            ] {
+                let profile = json!({"protocol":protocol,"packetEncoding":input});
+                assert_eq!(
+                    outbound(&profile, "test").unwrap()["packet_encoding"],
+                    expected
+                );
+            }
+            let profile = json!({"protocol":protocol,"packetEncoding":"unknown"});
+            let config = outbound(&profile, "test").unwrap();
+            if protocol == "vless" {
+                assert_eq!(config["packet_encoding"], "xudp");
+            } else {
+                assert!(config.get("packet_encoding").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn only_selected_apps_or_sites_requires_a_nonempty_list() {
+        let profile = json!({"protocol":"socks","host":"192.0.2.1","port":1080});
+        for (settings, error) in [
+            (json!({"appsMode":"only","appsList":[" "]}), ONLY_APPS_EMPTY),
+            (json!({"sitesMode":"only","sitesList":[]}), ONLY_SITES_EMPTY),
+        ] {
+            assert_eq!(single(&profile, &settings).unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn kill_switch_has_no_automatic_direct_route_for_russian_zones() {
+        let profile = json!({"protocol":"socks","host":"192.0.2.1","port":1080});
+        let zones = json!(["ru", "xn--p1ai", "su"]);
+        for (enabled, has_bypass) in [(false, true), (true, false)] {
+            let config = single(&profile, &json!({"killSwitch":enabled})).unwrap();
+            assert_eq!(
+                config["route"]["rules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|rule| { rule["domain_suffix"] == zones && rule["outbound"] == "direct" }),
+                has_bypass
+            );
+            assert_eq!(
+                config["dns"]["rules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|rule| { rule["domain_suffix"] == zones && rule["server"] == "flow-dns" }),
+                has_bypass
+            );
+        }
+    }
+
+    #[test]
+    fn selected_russian_sites_take_precedence_over_the_automatic_bypass() {
+        let profile = json!({"protocol":"socks","host":"192.0.2.1","port":1080});
+        let config = single(
+            &profile,
+            &json!({"sitesMode":"only","sitesList":["ozon.ru", "пример.рф", "example.su"]}),
+        )
+        .unwrap();
+        let selected = json!(["ozon.ru", "xn--e1afmkfd.xn--p1ai", "example.su"]);
+        let rules = config["route"]["rules"].as_array().unwrap();
+        let selected_index = rules
+            .iter()
+            .position(|rule| rule["domain_suffix"] == selected && rule["outbound"] == "proxy")
+            .unwrap();
+        let bypass_index = rules
+            .iter()
+            .position(|rule| {
+                rule["domain_suffix"] == json!(["ru", "xn--p1ai", "su"])
+                    && rule["outbound"] == "direct"
+            })
+            .unwrap();
+        assert!(selected_index < bypass_index);
+        assert_eq!(config["route"]["final"], "direct");
+        assert_eq!(config["dns"]["rules"][0]["domain_suffix"], selected);
+        assert_eq!(config["dns"]["rules"][0]["server"], "remote");
+    }
+
     #[test]
     fn ipv6_endpoint_bypasses_the_tun_while_other_ipv6_is_captured_and_rejected() {
         let profile = parse_link(

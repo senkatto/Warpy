@@ -19,6 +19,30 @@ class SettingsStoreTest {
     }
 
     @Test
+    fun migratesOnlyKnownLegacyTrojanPasswordsFromTheirOriginalLink() {
+        val legacy = VpnProfile(
+            "Trojan", Protocol.Trojan, "vpn.example.com", 443,
+            password = "secret+value", raw = "trojan://secret%252Bvalue@vpn.example.com#Trojan",
+        )
+        val override = legacy.copy(password = "manual-override")
+        val changedEndpoint = legacy.copy(server = "other.example.com")
+        val unknownSource = legacy.copy(raw = "")
+        val stored = listOf(legacy, override, changedEndpoint, unknownSource)
+        prefs.edit().putInt("profilesSchemaVersion", 5).commit()
+        securePrefs.edit().putString("profilesJson", serializeProfilesJson(stored)).commit()
+
+        val expected = listOf(legacy.copy(password = "secret%2Bvalue"), override, changedEndpoint, unknownSource)
+
+        assertEquals(expected, uiStore.load().profiles)
+        assertEquals(expected, parseProfilesJson(securePrefs.getString("profilesJson", "").orEmpty()).getOrThrow())
+        assertEquals(expected, SettingsStore(prefs, securePrefs).load().profiles)
+
+        securePrefs.edit().putString("profilesJson", "{broken").commit()
+        assertEquals(expected, SettingsStore(prefs, securePrefs).load().profiles)
+        assertEquals(expected, parseProfilesJson(securePrefs.getString("profilesJson", "").orEmpty()).getOrThrow())
+    }
+
+    @Test
     fun delayedServiceSelectionDoesNotRestoreDeletedProfiles() {
         assertTrue(uiStore.save(AppSettings(profiles = profiles, activeProfileIndex = 2)))
         val switchSnapshot = serviceStore.load()

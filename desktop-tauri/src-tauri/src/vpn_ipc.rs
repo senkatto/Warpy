@@ -18,8 +18,8 @@ use windows_service::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, LocalFree, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
-        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, LocalFree, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        ERROR_PIPE_LISTENING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     },
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
@@ -46,6 +46,7 @@ const CONNECT_TIMEOUT_MS: u32 = 1_000;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const START_RESPONSE_TIMEOUT: Duration = Duration::from_secs(40);
 const POLL_INTERVAL: Duration = Duration::from_millis(4);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const RESPONSE_ACK: u8 = 0xA5;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -180,7 +181,15 @@ where
                     &attributes,
                 )
             };
-            let pipe = OwnedHandle::new(handle)?;
+            let pipe = match OwnedHandle::new(handle) {
+                Ok(pipe) => pipe,
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    // Active handlers own all four instances. Wait for one to finish.
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                    continue;
+                }
+                Err(error) => return Err(error.to_string()),
+            };
 
             if !wait_for_client(pipe.raw(), running)? {
                 continue;
@@ -242,7 +251,7 @@ fn wait_for_client(handle: HANDLE, running: &AtomicBool) -> Result<bool, String>
         match std::io::Error::last_os_error().raw_os_error() {
             Some(code) if code == ERROR_PIPE_CONNECTED as i32 => return Ok(true),
             Some(code) if code == ERROR_PIPE_LISTENING as i32 => {
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(ACCEPT_POLL_INTERVAL);
             }
             Some(code) if code == ERROR_NO_DATA as i32 => return Ok(false),
             _ => {
@@ -406,7 +415,7 @@ fn verify_peer_process_image(pipe: HANDLE, client: bool) -> Result<(), String> {
 
 fn process_image_path(process_id: u32) -> Result<PathBuf, String> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-    let process = OwnedHandle::new(process)?;
+    let process = OwnedHandle::new(process).map_err(|error| error.to_string())?;
     let mut buffer = vec![0_u16; 32_768];
     let mut length = buffer.len() as u32;
     if unsafe { QueryFullProcessImageNameW(process.raw(), 0, buffer.as_mut_ptr(), &mut length) }
@@ -443,9 +452,9 @@ struct OwnedHandle(HANDLE);
 unsafe impl Send for OwnedHandle {}
 
 impl OwnedHandle {
-    fn new(handle: HANDLE) -> Result<Self, String> {
+    fn new(handle: HANDLE) -> std::io::Result<Self> {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(std::io::Error::last_os_error());
         }
         Ok(Self(handle))
     }
@@ -514,9 +523,10 @@ mod tests {
         path::Path,
         sync::{
             atomic::{AtomicBool, Ordering},
-            Arc,
+            mpsc, Arc,
         },
         thread,
+        time::{Duration, Instant},
     };
 
     #[test]
@@ -628,5 +638,53 @@ mod tests {
                 .expect("service response"),
             json!("Connected")
         );
+    }
+
+    #[test]
+    fn full_named_pipe_recovers_when_a_client_finishes() {
+        let pipe_name = format!(r"\\.\pipe\WarpyVpnService.test.full.{}", std::process::id());
+        let running = AtomicBool::new(true);
+        let release = AtomicBool::new(false);
+        let (entered, ready) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                run_server_named(
+                    &pipe_name,
+                    &running,
+                    |_| {
+                        if !release.load(Ordering::Acquire) {
+                            let _ = entered.send(());
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while !release.load(Ordering::Acquire) && Instant::now() < deadline {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        Ok(json!("Connected"))
+                    },
+                    |_| {},
+                )
+            });
+            let clients: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| call_named(&pipe_name, &VpnRequest::Status, false)))
+                .collect();
+            let saturated = (0..4).all(|_| ready.recv_timeout(Duration::from_secs(2)).is_ok());
+            thread::sleep(Duration::from_millis(80));
+            release.store(true, Ordering::Release);
+
+            let all_answered = clients.into_iter().all(
+                |client| matches!(client.join(), Ok(Ok(Ok(value))) if value == json!("Connected")),
+            );
+            let next_request = call_named(&pipe_name, &VpnRequest::Status, false);
+            running.store(false, Ordering::Release);
+            let server_result = server.join().expect("join IPC server");
+
+            assert!(
+                saturated && all_answered,
+                "four concurrent calls must complete"
+            );
+            server_result.expect("full IPC must not stop the server");
+            assert!(matches!(next_request, Ok(Ok(value)) if value == json!("Connected")));
+        });
     }
 }

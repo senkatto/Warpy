@@ -296,6 +296,21 @@ class ProfileParserTest {
     }
 
     @Test
+    fun testParseTrojanDecodesCredentialsExactlyOnce() {
+        val credentials = mapOf(
+            "secret%252B" to "secret%2B",
+            "secret%2Bplus" to "secret+plus",
+            "secret+plus" to "secret+plus",
+            "secret%20word" to "secret word",
+        )
+
+        for ((encoded, expected) in credentials) {
+            val profile = ProfileParser.parse("trojan://$encoded@example.com:443#Trojan").getOrThrow()
+            assertEquals(expected, profile.password, encoded)
+        }
+    }
+
+    @Test
     fun testParseUnsupportedTransport() {
         val link = "vless://96b0101c-0eb9-4089-9a00-111122223333@1.2.3.4:443?type=quic"
         val result = ProfileParser.parse(link)

@@ -16,7 +16,8 @@ use crate::vpn_recovery::{RecoveryState, MAX_RECOVERY_ATTEMPTS};
 
 #[cfg(windows)]
 use crate::vpn_kill_switch::{
-    competing_vpn_active, KillSwitchState, VpnKillSwitch, COMPETING_VPN_ERROR,
+    check_kill_switch_routes, competing_vpn_active, KillSwitchState, VpnKillSwitch,
+    COMPETING_VPN_ERROR,
 };
 #[cfg(windows)]
 use crate::vpn_probe::{configure_tunnel_probe, TunnelProbe};
@@ -222,6 +223,10 @@ impl VpnEngine {
         if self.start_cancelled.swap(false, Ordering::AcqRel) {
             self.set_state(EngineState::Stopped);
             return Err(START_CANCELLED.to_string());
+        }
+        #[cfg(windows)]
+        if kill_switch {
+            check_kill_switch_routes(config)?;
         }
         #[cfg(windows)]
         if competing_vpn_active()? {

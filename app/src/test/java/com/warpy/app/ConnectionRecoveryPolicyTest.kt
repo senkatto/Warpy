@@ -10,12 +10,38 @@ import com.warpy.app.vpn.isUsablePhysicalNetwork
 import com.warpy.app.vpn.physicalNetworkPriority
 import com.warpy.app.vpn.shouldRetryCommandHandshake
 import com.warpy.app.vpn.tunnelWatchdogIntervalMillis
+import com.warpy.app.vpn.weakWifiSignal
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ConnectionRecoveryPolicyTest {
+    @Test
+    fun `a gradual fade starts early checks and a small bounce does not end them`() {
+        var weak = false
+        val changes = listOf(-63, -72, -79, -76, -81, -72, -68).map { rssi ->
+            weak = weakWifiSignal(rssi, weak)
+            weak
+        }
+        assertEquals(listOf(false, false, true, true, true, true, false), changes)
+        assertFalse(weakWifiSignal(Int.MIN_VALUE, false))
+        assertFalse(weakWifiSignal(-127, false))
+        assertTrue(tunnelWatchdogIntervalMillis(false, 0, wifiAtRisk = true) <= 2_000L)
+        assertTrue(tunnelWatchdogIntervalMillis(false, 1, wifiAtRisk = true) <= 5_000L)
+    }
+
+    @Test
+    fun `only proven wifi failure lets validated cellular beat preferred validated wifi`() {
+        val healthy = physicalNetworkPriority(true, false, true, false, false, true, true)
+        val failed = physicalNetworkPriority(true, false, true, false, false, true, true, wifiProbeFailed = true)
+        val ready = physicalNetworkPriority(true, false, false, true, true, false)
+        val pending = physicalNetworkPriority(false, false, false, true, true, false, true)
+        assertTrue(healthy > ready)
+        assertTrue(ready > failed)
+        assertTrue(failed > pending)
+    }
+
     @Test
     fun `healthy screen off tunnel uses at most twelve scheduled probes an hour`() {
         val interval = tunnelWatchdogIntervalMillis(isInteractive = false, consecutiveFailures = 0)

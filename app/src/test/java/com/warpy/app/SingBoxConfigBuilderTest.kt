@@ -356,7 +356,8 @@ class SingBoxConfigBuilderTest {
     @Test
     fun `remote dns uses doh through the active tunnel`() {
         val root = JSONObject(SingBoxConfigBuilder.build(AppSettings(profiles = listOf(profile))))
-        val servers = root.getJSONObject("dns").getJSONArray("servers")
+        val dns = root.getJSONObject("dns")
+        val servers = dns.getJSONArray("servers")
         val remote = (0 until servers.length())
             .map(servers::getJSONObject)
             .single { it.optString("tag") == "remote" }
@@ -367,6 +368,24 @@ class SingBoxConfigBuilderTest {
         assertEquals("/dns-query", remote.getString("path"))
         assertEquals("cloudflare-dns.com", remote.getJSONObject("tls").getString("server_name"))
         assertEquals("proxy", remote.getString("detour"))
+        assertEquals("remote", dns.getString("final"))
+    }
+
+    @Test
+    fun `vless tls honors explicit insecure opt in and otherwise verifies certificates`() {
+        val link = "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls"
+        val parameters = mapOf("" to false, "&allowInsecure=1" to true, "&insecure=0" to false)
+
+        for ((parameter, expected) in parameters) {
+            val vless = ProfileParser.parse(link + parameter).getOrThrow()
+            val tls = JSONObject(SingBoxConfigBuilder.build(AppSettings(profiles = listOf(vless))))
+                .getJSONArray("outbounds")
+                .getJSONObject(0)
+                .getJSONObject("tls")
+
+            assertTrue(tls.getBoolean("enabled"))
+            assertEquals(expected, tls.optBoolean("insecure"), parameter)
+        }
     }
 
     @Test
@@ -444,6 +463,16 @@ class SingBoxConfigBuilderTest {
         assertEquals("stream-up", transport.getString("mode"))
         assertEquals("/warpy", transport.getString("path"))
         assertEquals("cdn.example.com", transport.getString("host"))
+    }
+
+    @Test
+    fun `vmess packet encoding never passes unsupported tokens to the core`() {
+        for ((input, expected) in listOf("none" to "", " XUDP " to "xudp", "packetaddr" to "packetaddr", "unknown" to null)) {
+            val vmess = profile.copy(protocol = Protocol.Vmess, packetEncoding = input)
+            val outbound = JSONObject(SingBoxConfigBuilder.build(AppSettings(profiles = listOf(vmess))))
+                .getJSONArray("outbounds").getJSONObject(0)
+            assertEquals(expected, outbound.opt("packet_encoding"))
+        }
     }
 
     @Test
@@ -566,6 +595,7 @@ class SingBoxConfigBuilderTest {
             SingBoxConfigBuilder.build(
                 AppSettings(
                     profiles = listOf(profile),
+                    adBlockEnabled = true,
                     siteTunnelMode = AppTunnelMode.Exclude,
                     tunneledSites = setOf("example.com", "media.example.org"),
                 ),
@@ -585,6 +615,15 @@ class SingBoxConfigBuilderTest {
 
         assertEquals("direct", siteRule.getString("outbound"))
         assertEquals("proxy", route.getString("final"))
+
+        val dns = root.getJSONObject("dns")
+        val dnsRules = dns.getJSONArray("rules")
+        val siteDnsRule = (0 until dnsRules.length()).map(dnsRules::getJSONObject)
+            .single { it.has("domain_suffix") }
+        assertEquals(siteRule.getJSONArray("domain_suffix").toString(), siteDnsRule.getJSONArray("domain_suffix").toString())
+        assertEquals("local", siteDnsRule.getString("server"))
+        assertEquals("remote", dns.getString("final"))
+        assertEquals("block", dnsRules.getJSONObject(0).getString("server"))
     }
 
     @Test
@@ -593,6 +632,7 @@ class SingBoxConfigBuilderTest {
             SingBoxConfigBuilder.build(
                 AppSettings(
                     profiles = listOf(profile),
+                    adBlockEnabled = true,
                     siteTunnelMode = AppTunnelMode.Include,
                     tunneledSites = setOf("example.com"),
                 ),
@@ -608,6 +648,15 @@ class SingBoxConfigBuilderTest {
 
         assertEquals("example.com", siteRule.getJSONArray("domain_suffix").getString(0))
         assertEquals("direct", route.getString("final"))
+
+        val dns = root.getJSONObject("dns")
+        val dnsRules = dns.getJSONArray("rules")
+        val siteDnsRule = (0 until dnsRules.length()).map(dnsRules::getJSONObject)
+            .single { it.has("domain_suffix") }
+        assertEquals("example.com", siteDnsRule.getJSONArray("domain_suffix").getString(0))
+        assertEquals("remote", siteDnsRule.getString("server"))
+        assertEquals("local", dns.getString("final"))
+        assertEquals("block", dnsRules.getJSONObject(0).getString("server"))
     }
 }
 

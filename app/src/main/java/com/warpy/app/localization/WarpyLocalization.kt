@@ -20,6 +20,9 @@ internal object WarpyLocalization {
         "Все сайты используют VPN" to "All websites use the VPN",
         "Вставить из буфера" to "Import from clipboard",
         "Выберите приложения для туннелирования" to "Select applications for tunneling",
+        "проверка…" to "checking…",
+        "недоступен" to "unavailable",
+        "не проверен" to "not checked",
         "выбран" to "selected",
         "Выбрать режим туннелирования" to "Select tunneling mode",
         "Выбрать, какие приложения используют VPN" to "Choose which applications use the VPN",
@@ -37,6 +40,9 @@ internal object WarpyLocalization {
         "Скачиваем обновление" to "Downloading update",
         "Разрешите установку обновления" to "Allow update installation",
         "Не удалось установить обновление" to "Could not install update",
+        "Файл обновления недоступен" to "The update file is unavailable",
+        "Разрешите Warpy устанавливать обновления" to "Allow Warpy to install updates",
+        "Android не открыл установщик обновления" to "Android could not open the update installer",
         "Warpy обновится и снова откроется" to "Warpy will update and reopen",
         "Позже" to "Later",
         "Обновить" to "Update",
@@ -46,6 +52,20 @@ internal object WarpyLocalization {
         "Дополнительно" to "Advanced",
         "Доступ к домашней сети" to "Local network access",
         "Загрузка подписки..." to "Loading subscription...",
+        "Читаем QR-код..." to "Reading QR code...",
+        "На изображении не найден QR-код" to "No QR code found in the image",
+        "Некорректная ссылка подписки" to "Invalid subscription link",
+        "Подписка должна использовать HTTPS" to "Subscriptions must use HTTPS",
+        "Подписка пуста" to "The subscription is empty",
+        "Ссылка подписки не должна содержать логин или пароль в адресе" to
+            "The subscription URL must not contain a username or password",
+        "Вместо подписки сервер вернул веб-страницу" to "The server returned a web page instead of a subscription",
+        "Сервер подписки вернул пустой ответ" to "The subscription server sent an empty response",
+        "Слишком много перенаправлений подписки" to "Too many subscription redirects",
+        "Перенаправление без адреса" to "The subscription redirect is missing a URL",
+        "Некорректное перенаправление подписки" to "Invalid subscription redirect",
+        "Подписка перенаправляет на небезопасный адрес" to "The subscription redirects to an insecure URL",
+        "Перенаправление содержит логин или пароль в адресе" to "The redirect URL contains a username or password",
         "Загрузка приложений..." to "Loading applications...",
         "Интерфейс" to "Interface",
         "Закрепить Warpy в системных настройках Android" to "Keep Warpy enabled in Android VPN settings",
@@ -101,6 +121,9 @@ internal object WarpyLocalization {
         "Пинг" to "Ping",
         "Тип профиля определяется автоматически." to "The profile type is detected automatically.",
         "Поделиться профилем" to "Share profile",
+        "Подключиться к новому профилю?" to "Connect to the new profile?",
+        "Подключиться" to "Connect",
+        "Оставить текущий" to "Keep current",
         "Подключение" to "Connection",
         "Подключение..." to "Connecting...",
         "Подключено" to "Connected",
@@ -185,6 +208,10 @@ internal object WarpyLocalization {
         "Android не выдал разрешение на VPN" to "Android did not grant VPN permission",
         "Android не открыл запрос разрешения VPN" to "Android could not open the VPN permission request",
         "Android требует разрешение на VPN" to "Android requires VPN permission",
+        "Android запретил запуск VPN. Проверьте разрешение VPN в настройках системы" to
+            "Android blocked the VPN from starting. Check VPN permission in system settings",
+        "Android не разрешил запустить VPN в фоне. Откройте Warpy и повторите" to
+            "Android blocked the VPN from starting in the background. Open Warpy and try again",
         "Конфиг пустой." to "The configuration is empty.",
         "Автоматически восстанавливать VPN после сна и смены сети" to
             "Automatically restore VPN after sleep and network changes",
@@ -216,6 +243,12 @@ internal object WarpyLocalization {
         translations[source]?.let { return it }
 
         return when {
+            source.startsWith("Доступна версия ") ->
+                "Version ${source.removePrefix("Доступна версия ")} is available"
+            source.startsWith("Установлена версия ") ->
+                "Version ${source.removePrefix("Установлена версия ")} is installed"
+            source.startsWith("Сервер подписки вернул HTTP ") ->
+                "Subscription server returned HTTP ${source.removePrefix("Сервер подписки вернул HTTP ")}"
             source.startsWith("Профиль «") && source.endsWith("» будет удалён.") ->
                 "Profile “${source.removePrefix("Профиль «").removeSuffix("» будет удалён.")}” will be deleted."
             source.startsWith("Импортировано профилей: ") ->

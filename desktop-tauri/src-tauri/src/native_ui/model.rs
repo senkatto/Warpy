@@ -196,8 +196,7 @@ impl Ui {
         self.status == "connected"
     }
     pub fn connecting(&self) -> bool {
-        self.status == "connecting"
-            || self.command.as_deref() == Some("start") && self.status == "stopped"
+        self.status == "connecting" || self.command.as_deref() == Some("start") && !self.connected()
     }
     pub fn open(&self, overlay: Overlay) -> bool {
         self.overlays.contains(&overlay)

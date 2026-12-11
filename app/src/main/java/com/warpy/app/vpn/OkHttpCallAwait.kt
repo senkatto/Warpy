@@ -6,7 +6,9 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Response
 
-internal suspend fun Call.awaitStatusCode(): Int = suspendCancellableCoroutine { continuation ->
+internal suspend fun Call.awaitStatusCode(
+    readBody: ((Response) -> Unit)? = null,
+): Int = suspendCancellableCoroutine { continuation ->
     continuation.invokeOnCancellation { cancel() }
     enqueue(object : Callback {
         override fun onFailure(call: Call, error: IOException) {
@@ -14,8 +16,12 @@ internal suspend fun Call.awaitStatusCode(): Int = suspendCancellableCoroutine {
         }
 
         override fun onResponse(call: Call, response: Response) {
-            val statusCode = response.use { it.code }
-            continuation.resumeWith(Result.success(statusCode))
+            continuation.resumeWith(runCatching {
+                response.use {
+                    readBody?.invoke(it)
+                    it.code
+                }
+            })
         }
     })
 }

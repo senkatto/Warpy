@@ -8,6 +8,7 @@ internal data class UpstreamIdentity(
     val ipv4Addresses: Set<String> = emptySet(),
     val defaultRoutes: Set<String> = emptySet(),
     val isValidated: Boolean = false,
+    val wifiAtRisk: Boolean = false,
 )
 
 internal fun UpstreamIdentity.hasSameConnection(other: UpstreamIdentity?): Boolean =
@@ -45,6 +46,7 @@ internal fun physicalNetworkPriority(
     isMetered: Boolean,
     isCurrent: Boolean,
     isSystemPreferred: Boolean = false,
+    wifiProbeFailed: Boolean = false,
 ): Int {
     val transportPriority = when {
         hasEthernet -> 300
@@ -54,6 +56,7 @@ internal fun physicalNetworkPriority(
     }
     return (if (isValidated) 1_000 else 0) +
         (if (isSystemPreferred) 500 else 0) +
+        (if (isValidated && hasWifi && wifiProbeFailed) -700 else 0) +
         transportPriority +
         (if (isMetered) 0 else 20) +
         (if (isCurrent) 5 else 0)
@@ -62,8 +65,24 @@ internal fun physicalNetworkPriority(
 internal fun shouldRetryCommandHandshake(failedAttempts: Int, elapsedMillis: Long): Boolean =
     failedAttempts < MAX_COMMAND_HANDSHAKE_ATTEMPTS && elapsedMillis < COMMAND_HANDSHAKE_TIMEOUT_MS
 
-internal fun tunnelWatchdogIntervalMillis(isInteractive: Boolean, consecutiveFailures: Int): Long =
-    if (isInteractive || consecutiveFailures > 0) 30_000L else 5 * 60_000L
+internal fun weakWifiSignal(rssi: Int, wasWeak: Boolean): Boolean = when {
+    rssi !in -126..-1 -> wasWeak
+    wasWeak -> rssi < -70
+    else -> rssi <= -78
+}
+
+internal fun tunnelWatchdogIntervalMillis(
+    isInteractive: Boolean,
+    consecutiveFailures: Int,
+    wifiAtRisk: Boolean = false,
+    successfulChecks: Int = 0,
+): Long = when {
+    wifiAtRisk && consecutiveFailures > 0 -> 2_000L
+    wifiAtRisk && successfulChecks == 0 -> 1_000L
+    wifiAtRisk && successfulChecks < 4 -> 6_000L
+    wifiAtRisk || isInteractive || consecutiveFailures > 0 -> 30_000L
+    else -> 5 * 60_000L
+}
 
 internal const val NETWORK_CHANGE_DEBOUNCE_MS = 350L
 internal const val MAX_COMMAND_HANDSHAKE_ATTEMPTS = 20

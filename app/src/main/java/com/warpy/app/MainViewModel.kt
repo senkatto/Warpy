@@ -34,26 +34,18 @@ import android.content.Intent
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
 import com.warpy.app.vpn.measureTcpLatency
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody
-import okio.BufferedSink
 
 data class MainUiState(
     val vpnStartPending: Boolean = false,
     val settings: AppSettings = AppSettings(),
-    val importText: String = "",
     val diagnostics: Diagnostics = Diagnostics(),
     val commandError: String? = null,
     val pendingImportedProfileIndex: Int? = null,
@@ -117,9 +109,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var profileProbeJob: kotlinx.coroutines.Job? = null
     private var profileProbeCheckedAt = 0L
     private var profileProbeProfiles: List<VpnProfile> = emptyList()
+    private val pendingProfileProbeIndices = linkedSetOf<Int>()
 
     init {
         handler.post { regenerateConfig() }
+        viewModelScope.launch(Dispatchers.IO) { ProfileProbeRequest.deleteLegacySnapshots(application.cacheDir) }
     }
 
     fun setUiVisible(visible: Boolean) {
@@ -230,7 +224,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissUpdate() {
-        if (_state.value.update.stage == UpdateStage.Available) {
+        if (_state.value.update.stage in setOf(UpdateStage.Available, UpdateStage.Error)) {
             _state.value = _state.value.copy(update = UpdateUiState())
         }
     }
@@ -239,13 +233,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = _state.value
         val profiles = current.settings.profiles
         val requested = indices.filter { it in profiles.indices }.distinct()
-        if (requested.isEmpty() || profileProbeRequest != null) return
+        if (requested.isEmpty()) return
         val fresh = profiles == profileProbeProfiles &&
             SystemClock.elapsedRealtime() - profileProbeCheckedAt < PROFILE_PROBE_TTL_MS &&
             requested.all { index ->
                 current.profileProbes[index]?.status?.let { it != ProfileProbeStatus.Checking } == true
             }
         if (!force && fresh) return
+        val activeRequest = profileProbeRequest
+        if (activeRequest != null) {
+            pendingProfileProbeIndices.addAll(if (force) requested else requested - activeRequest.indices.toSet())
+            return
+        }
 
         val request = ProfileProbeRequest(profiles.toList(), requested)
         profileProbeRequest = request
@@ -257,16 +256,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         profileProbeJob = viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { request.writeSnapshot(getApplication<Application>().cacheDir) }
+                val snapshotKey = withContext(Dispatchers.IO) {
+                    request.writeSnapshot(getApplication<Application>().cacheDir)
+                }
                 if (profileProbeRequest?.id != request.id) return@launch
                 getApplication<Application>().startService(
                     Intent(getApplication(), ProfileProbeService::class.java)
                         .setAction(ProfileProbeService.ACTION_PROBE)
                         .putExtra(ProfileProbeService.EXTRA_REQUEST_ID, request.id)
+                        .putExtra(ProfileProbeService.EXTRA_SNAPSHOT_KEY, snapshotKey)
                         .putExtra(ProfileProbeService.EXTRA_INDICES, requested.toIntArray()),
                 )
                 delay(10_000L + ((requested.size + 3) / 4) * ProfileLatencyProbe.MAX_DURATION_MILLIS)
-                cancelProfileProbes()
+                cancelProfileProbes(clearQueue = false)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -302,14 +304,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             },
         )
+        if (pendingProfileProbeIndices.isNotEmpty()) {
+            val pending = pendingProfileProbeIndices.toList()
+            pendingProfileProbeIndices.clear()
+            refreshProfileProbes(pending, force = true)
+        }
     }
 
-    private fun cancelProfileProbes() {
+    private fun cancelProfileProbes(clearQueue: Boolean = true) {
+        if (clearQueue) pendingProfileProbeIndices.clear()
         val request = profileProbeRequest ?: return
-        finishProfileProbes(request.id)
         getApplication<Application>().stopService(
             Intent(getApplication(), ProfileProbeService::class.java),
         )
+        finishProfileProbes(request.id)
     }
 
     fun canInstallUpdates(): Boolean = updater.canRequestPackageInstalls()
@@ -340,57 +348,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun setImportText(value: String) {
-        _state.value = _state.value.copy(importText = value)
-    }
-
-    fun importProfile() {
-        importProfile(_state.value.importText)
-    }
-
-    fun importProfile(value: String): Boolean {
+    suspend fun importProfile(value: String): Result<Unit> {
         val trimmed = value.trim()
+        if (trimmed.isBlank()) return Result.failure(IllegalArgumentException("Буфер обмена пуст."))
         if (trimmed.startsWith("http://", ignoreCase = true)) {
-            fail("Подписка должна использовать HTTPS")
-            return false
+            return Result.failure(IllegalArgumentException("Подписка должна использовать HTTPS"))
         }
         if (trimmed.startsWith("https://", ignoreCase = true)) {
             val groupName = runCatching { subscriptionDisplayName(trimmed) }.getOrElse {
-                fail("Некорректная ссылка подписки")
-                return false
+                return Result.failure(IllegalArgumentException("Некорректная ссылка подписки"))
             }
-            _state.value = _state.value.copy(
-                commandError = null,
-            )
-            viewModelScope.launch(Dispatchers.IO) {
-                val result = SubscriptionFetcher.fetch(trimmed).fold(
-                    onSuccess = SubscriptionParser::parse,
-                    onFailure = { Result.failure(it) },
-                )
-                withContext(Dispatchers.Main) {
-                    result.onSuccess { parsed ->
-                        finishProfileImport(
-                            parsed.profiles.map { profile -> profile.copy(group = groupName) },
-                        )
-                    }.onFailure { err ->
-                        fail("Ошибка загрузки подписки: ${err.message}")
-                    }
-                }
+            val parsed = withContext(Dispatchers.IO) {
+                SubscriptionFetcher.fetch(trimmed).fold(SubscriptionParser::parse) { Result.failure(it) }
+            }.getOrElse { error ->
+                val reason = error.message ?: "Не удалось разобрать профили из подписки"
+                return Result.failure(IllegalArgumentException("Ошибка загрузки подписки: $reason"))
             }
-            return true
+            return finishProfileImport(parsed.profiles.map { it.copy(group = groupName) })
         }
 
-        val parsed = SubscriptionParser.parse(trimmed).getOrElse { error ->
-            fail(error.message ?: "Не удалось разобрать профили")
-            return false
-        }
-        finishProfileImport(parsed.profiles)
-        return true
+        val parsed = withContext(Dispatchers.Default) { SubscriptionParser.parse(trimmed) }
+            .getOrElse { return Result.failure(it) }
+        return finishProfileImport(parsed.profiles)
     }
 
-    private fun finishProfileImport(importedProfiles: List<VpnProfile>) {
+    private fun finishProfileImport(importedProfiles: List<VpnProfile>): Result<Unit> {
         val current = _state.value
-        val merged = mergeImportedProfiles(current.settings.profiles, importedProfiles) ?: return
+        val merged = mergeImportedProfiles(current.settings.profiles, importedProfiles)
+            ?: return Result.failure(IllegalArgumentException("Не удалось разобрать профили из подписки"))
         val wasRunning = current.diagnostics.status == VpnStatus.Connected ||
             current.diagnostics.status == VpnStatus.Connecting ||
             com.warpy.app.vpn.WarpyService.shouldBeRunning(getApplication())
@@ -398,14 +383,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             profiles = merged.profiles,
             activeProfileIndex = if (wasRunning) current.settings.activeProfileIndex else merged.importedIndex,
         )
-        if (!updateSettings(nextSettings)) return
+        if (!updateSettings(nextSettings, reportFailure = false)) {
+            return Result.failure(IllegalStateException("Не удалось сохранить настройки"))
+        }
         _state.value = _state.value.copy(
-            importText = "",
             commandError = null,
             pendingImportedProfileIndex = merged.importedIndex.takeIf { wasRunning },
             autoConnectImportedProfileIndex = merged.importedIndex.takeUnless { wasRunning },
         )
         regenerateConfig()
+        return Result.success(Unit)
     }
 
     fun dismissImportedProfilePrompt() {
@@ -445,7 +432,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         if (!updateSettings(settings)) return
         _state.value = _state.value.copy(
-            importText = "",
             diagnostics = _state.value.diagnostics.copy(
                 runtimeProfileIndex = current.diagnostics.runtimeProfileIndex
                     .takeIf { runtimeAction == ProfileRemovalRuntimeAction.Keep },
@@ -581,6 +567,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun applyServiceConnecting(message: String) {
+        cancelSpeedTest()
         _state.value = _state.value.copy(
             vpnStartPending = false,
             diagnostics = _state.value.diagnostics.copy(
@@ -606,9 +593,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: SystemClock.elapsedRealtime()
         val settings = store.load()
         applySettingsSnapshot(settings)
+        if (connectedAt != current.connectedAtMillis || current.runtimeProfileIndex != runtimeProfileIndex.takeIf { it >= 0 }) {
+            cancelSpeedTest()
+        }
         _state.value = _state.value.copy(
             settings = settings,
-            diagnostics = current.copy(
+            diagnostics = _state.value.diagnostics.copy(
                 status = VpnStatus.Connected,
                 message = message,
                 connectedAtMillis = connectedAt,
@@ -621,6 +611,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun applyServiceStopped() {
+        cancelSpeedTest()
         _state.value = _state.value.copy(
             vpnStartPending = false,
             diagnostics = _state.value.diagnostics.copy(
@@ -643,6 +634,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun applyServiceError(message: String) {
+        cancelSpeedTest()
         _state.value = _state.value.copy(
             vpnStartPending = false,
             diagnostics = _state.value.diagnostics.copy(
@@ -704,25 +696,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         speedTestJob = viewModelScope.launch {
             try {
                 setSpeedTest(SpeedTestState(running = true, stage = "Сейчас замеряем: пинг"))
-                val clientCheck = withContext(Dispatchers.IO) { runCatching { createSpeedTestClient() } }
-                val client = clientCheck.getOrNull()?.first
-                val ping = clientCheck.map { it.second }
-                val pingText = ping.getOrNull()?.let { "$it мс" } ?: "—"
+                val client = withContext(Dispatchers.IO) { runCatching { createSpeedTestClient() }.getOrNull() }
                 if (client == null) {
                     setSpeedTest(
                         SpeedTestState(
                             running = false,
                             stage = "Тест неполный",
-                            pingText = pingText,
                             errorText = "Спидтест недоступен: локальный proxy не отвечает",
                         )
                     )
                     return@launch
                 }
 
+                val ping = measureHttpPing(client)
+                val pingText = ping?.let { "$it мс" } ?: "—"
                 setSpeedTest(SpeedTestState(running = true, stage = "Сейчас замеряем: загрузку", pingText = pingText))
                 val download = runCatching {
-                    measureDownload(client) { bytesPerSecond ->
+                    measureTransfer(client, upload = false) { bytesPerSecond ->
                         updateSpeedTest {
                             val liveMbps = smoothLiveSpeed(it.liveMbps, bytesPerSecond.toMbps())
                             it.copy(
@@ -731,6 +721,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+                coroutineContext.ensureActive()
                 val downloadText = download.getOrNull()?.let(::formatMegabits) ?: "—"
 
                 setSpeedTest(
@@ -743,7 +734,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
                 val upload = runCatching {
-                    measureUpload(client) { bytesPerSecond ->
+                    measureTransfer(client, upload = true) { bytesPerSecond ->
                         updateSpeedTest {
                             val liveMbps = smoothLiveSpeed(it.liveMbps, bytesPerSecond.toMbps())
                             it.copy(
@@ -752,8 +743,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+                coroutineContext.ensureActive()
                 val uploadText = upload.getOrNull()?.let(::formatMegabits) ?: "—"
-                val error = speedTestError(ping.isFailure, download.isFailure, upload.isFailure)
+                val error = speedTestError(ping == null, download.isFailure, upload.isFailure)
 
                 setSpeedTest(
                     SpeedTestState(
@@ -767,7 +759,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             } finally {
-                speedTestJob = null
+                if (speedTestJob === coroutineContext[kotlinx.coroutines.Job]) speedTestJob = null
             }
         }
     }
@@ -797,12 +789,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return _state.value.diagnostics.generatedConfig
     }
 
-    private fun updateSettings(settings: AppSettings): Boolean {
+    private fun updateSettings(settings: AppSettings, reportFailure: Boolean = true): Boolean {
         val normalizedSettings = settings.copy(
             activeProfileIndex = settings.activeProfileIndex.coerceIn(0, settings.profiles.lastIndex.coerceAtLeast(0))
         )
         if (!store.save(normalizedSettings)) {
-            fail("Не удалось сохранить настройки")
+            if (reportFailure) fail("Не удалось сохранить настройки")
             return false
         }
         applySettingsSnapshot(normalizedSettings)
@@ -913,13 +905,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun createSpeedTestClient(): Pair<OkHttpClient, Long> {
+    private fun createSpeedTestClient(): OkHttpClient {
         val port = com.warpy.app.vpn.WarpyService.activeProxyPort()
         val authorization = com.warpy.app.vpn.WarpyService.activeProxyAuthorization()
         check(port > 0) { "speedtest proxy unavailable" }
         check(authorization != null) { "speedtest proxy credentials unavailable" }
         val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(SPEED_TEST_PROXY_HOST, port))
-        val client = OkHttpClient.Builder()
+        return OkHttpClient.Builder()
+            .followRedirects(false)
             .proxy(proxy)
             .proxyAuthenticator { _, response ->
                 response.request.newBuilder()
@@ -930,188 +923,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .readTimeout(SPEED_TEST_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             .callTimeout(SPEED_TEST_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             .build()
-        return client to measureHttpPing(client)
-    }
-
-    private fun measureHttpPing(client: OkHttpClient): Long {
-        var best = Long.MAX_VALUE
-        repeat(3) {
-            val start = SystemClock.elapsedRealtime()
-            client.newCall(Request.Builder().url(PING_TEST_URL).get().build()).execute().use { response ->
-                check(response.isSuccessful) { "HTTP ${response.code}" }
-                response.body?.close()
-            }
-            best = minOf(best, SystemClock.elapsedRealtime() - start)
-        }
-        return best
-    }
-
-    private data class SpeedSample(val timestamp: Long, val bytes: Long)
-
-    private fun getTopHalfAverage(speeds: List<Double>): Double {
-        if (speeds.isEmpty()) return 0.0
-        val sorted = speeds.sorted()
-        val topHalf = sorted.drop(sorted.size / 2)
-        return topHalf.average()
-    }
-
-    private suspend fun measureDownload(client: OkHttpClient, onProgress: (Double) -> Unit): Double = coroutineScope {
-        val start = SystemClock.elapsedRealtime()
-        val endAt = start + SPEED_TEST_STAGE_MS
-        val totalBytes = AtomicLong(0L)
-        val workers = List(DOWNLOAD_STREAMS) { index ->
-            async(Dispatchers.IO) {
-                runCatching { measureDownloadStream(client, index, endAt, totalBytes) }
-            }
-        }
-
-        val samples = mutableListOf<SpeedSample>()
-        samples.add(SpeedSample(start, 0L))
-        val collectedSpeeds = mutableListOf<Double>()
-
-        while (SystemClock.elapsedRealtime() < endAt) {
-            delay(SPEED_TEST_PROGRESS_INTERVAL_MS)
-            val now = SystemClock.elapsedRealtime()
-            val bytes = totalBytes.get()
-
-            samples.add(SpeedSample(now, bytes))
-            while (samples.size > 1 && samples.first().timestamp < now - 1200L) {
-                samples.removeAt(0)
-            }
-
-            val oldest = samples.first()
-            val timeDelta = (now - oldest.timestamp).coerceAtLeast(1L)
-            val bytesDelta = (bytes - oldest.bytes).coerceAtLeast(0L)
-            val speedBps = bytesDelta * 1000.0 / timeDelta
-
-            onProgress(speedBps)
-
-            if (now - start > 1500L) {
-                collectedSpeeds.add(speedBps)
-            }
-        }
-        workers.awaitAll()
-
-        if (collectedSpeeds.isNotEmpty()) {
-            getTopHalfAverage(collectedSpeeds)
-        } else {
-            val bytes = totalBytes.get()
-            if (bytes <= 0L) error("download failed")
-            bytesPerSecond(bytes, start)
-        }
-    }
-
-    private fun measureDownloadStream(
-        client: OkHttpClient,
-        streamIndex: Int,
-        endAtMillis: Long,
-        totalBytes: AtomicLong,
-    ) {
-        val buffer = ByteArray(64 * 1024)
-        var requestIndex = 0
-        while (SystemClock.elapsedRealtime() < endAtMillis) {
-            var downloaded = false
-            for (baseUrl in DOWNLOAD_TEST_URLS) {
-                val separator = if (baseUrl.contains("?")) "&" else "?"
-                val url = "$baseUrl${separator}stream=$streamIndex&run=$requestIndex&ts=${SystemClock.elapsedRealtime()}"
-                runCatching {
-                    client.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
-                        check(response.isSuccessful) { "HTTP ${response.code}" }
-                        response.body?.byteStream()?.use { input ->
-                            while (SystemClock.elapsedRealtime() < endAtMillis) {
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                totalBytes.addAndGet(read.toLong())
-                                downloaded = true
-                            }
-                        }
-                    }
-                }
-                if (downloaded || SystemClock.elapsedRealtime() >= endAtMillis) break
-            }
-            if (!downloaded) {
-                Thread.sleep(120)
-            }
-            requestIndex++
-        }
-    }
-
-    private suspend fun measureUpload(client: OkHttpClient, onProgress: (Double) -> Unit): Double = coroutineScope {
-        val start = SystemClock.elapsedRealtime()
-        val endAt = start + SPEED_TEST_STAGE_MS
-        val totalBytes = AtomicLong(0L)
-        val workers = List(UPLOAD_STREAMS) {
-            async(Dispatchers.IO) {
-                runCatching { measureUploadStream(client, endAt, totalBytes) }
-            }
-        }
-
-        val samples = mutableListOf<SpeedSample>()
-        samples.add(SpeedSample(start, 0L))
-        val collectedSpeeds = mutableListOf<Double>()
-
-        while (SystemClock.elapsedRealtime() < endAt) {
-            delay(SPEED_TEST_PROGRESS_INTERVAL_MS)
-            val now = SystemClock.elapsedRealtime()
-            val bytes = totalBytes.get()
-
-            samples.add(SpeedSample(now, bytes))
-            while (samples.size > 1 && samples.first().timestamp < now - 1200L) {
-                samples.removeAt(0)
-            }
-
-            val oldest = samples.first()
-            val timeDelta = (now - oldest.timestamp).coerceAtLeast(1L)
-            val bytesDelta = (bytes - oldest.bytes).coerceAtLeast(0L)
-            val speedBps = bytesDelta * 1000.0 / timeDelta
-
-            onProgress(speedBps)
-
-            if (now - start > 1500L) {
-                collectedSpeeds.add(speedBps)
-            }
-        }
-        workers.awaitAll()
-
-        if (collectedSpeeds.isNotEmpty()) {
-            getTopHalfAverage(collectedSpeeds)
-        } else {
-            val bytes = totalBytes.get()
-            if (bytes <= 0L) error("upload failed")
-            bytesPerSecond(bytes, start)
-        }
-    }
-
-    private fun measureUploadStream(client: OkHttpClient, endAtMillis: Long, totalBytes: AtomicLong) {
-        val buffer = ByteArray(64 * 1024)
-        while (SystemClock.elapsedRealtime() < endAtMillis) {
-            var uploadedBytes = 0L
-            val body = object : RequestBody() {
-                override fun contentType(): MediaType? = null
-                override fun contentLength(): Long = UPLOAD_BYTES_PER_REQUEST.toLong()
-
-                override fun writeTo(sink: BufferedSink) {
-                    while (uploadedBytes < UPLOAD_BYTES_PER_REQUEST) {
-                        val chunk = minOf(buffer.size, UPLOAD_BYTES_PER_REQUEST - uploadedBytes.toInt())
-                        sink.write(buffer, 0, chunk)
-                        uploadedBytes += chunk
-                    }
-                }
-            }
-            val request = Request.Builder()
-                .url(UPLOAD_TEST_URL)
-                .post(body)
-                .build()
-            client.newCall(request).execute().use { response ->
-                check(response.isSuccessful) { "HTTP ${response.code}" }
-                totalBytes.addAndGet(uploadedBytes)
-            }
-        }
-    }
-
-    private fun bytesPerSecond(bytes: Long, startMillis: Long): Double {
-        val elapsed = (SystemClock.elapsedRealtime() - startMillis).coerceAtLeast(1L)
-        return bytes * 1000.0 / elapsed
     }
 
     override fun onCleared() {
@@ -1166,19 +977,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         const val PING_INTERVAL_MS = 10_000L
         const val PROFILE_PROBE_TTL_MS = 3 * 60 * 1000L
         const val SPEED_TEST_PROXY_HOST = "127.0.0.1"
-        const val SPEED_TEST_TIMEOUT_MS = 15_000
-        const val SPEED_TEST_STAGE_MS = 7_000L
-        const val SPEED_TEST_PROGRESS_INTERVAL_MS = 250L
-        const val DOWNLOAD_STREAMS = 6
-        const val UPLOAD_STREAMS = 4
-        const val UPLOAD_BYTES_PER_REQUEST = 256 * 1024
-        const val PING_TEST_URL = "https://www.gstatic.com/generate_204"
-        val DOWNLOAD_TEST_URLS = arrayOf(
-            "https://speed.cloudflare.com/__down?bytes=50000000",
-            "https://proof.ovh.net/files/100Mb.dat",
-            "https://ash-speed.hetzner.com/100MB.bin",
-        )
-        const val UPLOAD_TEST_URL = "https://speed.cloudflare.com/__up"
+        const val SPEED_TEST_TIMEOUT_MS = 3_000
     }
 }
 

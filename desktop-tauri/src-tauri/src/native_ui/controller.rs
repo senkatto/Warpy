@@ -928,14 +928,21 @@ impl Controller {
         }
         self.dirty = true;
     }
+    fn localize_connection_error(&self, error: String) -> String {
+        match error.as_str() {
+            config::ONLY_APPS_EMPTY => self.ui.t("tunnelOnlyAppsEmpty"),
+            config::ONLY_SITES_EMPTY => self.ui.t("tunnelOnlySitesEmpty"),
+            _ if error.contains("ANOTHER_VPN_ACTIVE") => self.ui.t("otherVpnActive"),
+            _ if error.contains(crate::vpn_kill_switch::KILL_SWITCH_SPLIT_CONFLICT) => {
+                self.ui.t("killSwitchSplitConflict")
+            }
+            _ => error,
+        }
+    }
     fn connection_error(&mut self, error: String) {
         self.tray_dirty = true;
         self.ui.command = None;
-        self.ui.error = if error.contains("ANOTHER_VPN_ACTIVE") {
-            self.ui.t("otherVpnActive")
-        } else {
-            error
-        };
+        self.ui.error = self.localize_connection_error(error);
         self.ui.command_error = self.ui.error.clone();
         self.next_status = 0.;
         self.dirty = true;
@@ -945,10 +952,7 @@ impl Controller {
             return;
         }
         if self.ui.command.is_some()
-            || matches!(
-                self.ui.status.as_str(),
-                "connected" | "connecting" | "error"
-            )
+            || matches!(self.ui.status.as_str(), "connected" | "connecting")
         {
             self.stop(false);
         } else {
@@ -992,6 +996,26 @@ impl Controller {
         self.dirty = true;
     }
     fn stop(&mut self, restart: bool) {
+        if restart {
+            let result = config::runtime(
+                self.ui.profiles(),
+                self.ui.active(),
+                &self.ui.settings,
+                false,
+            )
+            .and_then(|(config, _)| {
+                if self.ui.settings["killSwitch"] == true {
+                    crate::vpn_kill_switch::check_kill_switch_routes(&config.to_string())?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                let message = self.localize_connection_error(error);
+                self.ui.message(message);
+                self.dirty = true;
+                return;
+            }
+        }
         self.tray_dirty = true;
         let connecting = self.ui.connecting() || self.ui.command.as_deref() == Some("start");
         let generation = self.attempts.next();
@@ -2082,6 +2106,39 @@ mod tests {
         );
         assert_eq!(c.ui.status, "stopped");
         assert!(c.ui.command.is_none());
+    }
+    #[test]
+    fn pressing_power_retries_a_failed_connection_without_stopping_first() {
+        let mut c = controller();
+        c.start();
+        complete(&mut c, "start_vpn", Err("VPN start failed".into()));
+        c.apply_snapshot(&json!({"status":"Error","desiredRunning":false}), false);
+        assert_eq!(c.ui.status, "error");
+
+        c.toggle();
+
+        assert_eq!(c.ui.command.as_deref(), Some("start"));
+        assert_eq!(
+            requests(&c)
+                .iter()
+                .filter(|(_, name, _)| name == "start_vpn")
+                .count(),
+            2
+        );
+        assert!(!requests(&c).iter().any(|(_, name, _)| name == "stop_vpn"));
+    }
+    #[test]
+    fn incompatible_restart_keeps_the_current_tunnel_running() {
+        let mut c = controller();
+        c.apply_snapshot(&json!({"status":"Connected","desiredRunning":true}), false);
+        c.ui.kill_switch_status = "Armed".to_string();
+        c.ui.settings["killSwitch"] = true.into();
+        c.ui.settings["sitesMode"] = "bypass".into();
+        c.ui.settings["sitesList"] = json!(["example.org"]);
+        c.stop(true);
+        assert!(c.ui.connected());
+        assert!(c.ui.open(Overlay::Message));
+        assert!(!requests(&c).iter().any(|(_, name, _)| name == "stop_vpn"));
     }
     #[test]
     fn failed_saves_keep_the_previous_settings_and_keep_the_draft_reviewable() {

@@ -428,6 +428,9 @@ internal class VpnSessionReducer(
         event: VpnSessionEvent.ValidationFailed,
     ): VpnSessionReduction = current(snapshot, event.generation) {
         if (event.recoverable && snapshot.shouldRun) {
+            if (event.reason == ValidationReason.Recovery) {
+                return@current reduce(snapshot, VpnSessionEvent.RecoveryDeferred(event.generation, event.message))
+            }
             VpnSessionReduction(
                 snapshot.copy(state = VpnState.Recovering, connectedAtElapsedMillis = 0L, lastError = event.message),
                 listOf(

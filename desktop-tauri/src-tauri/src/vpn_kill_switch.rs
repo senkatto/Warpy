@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeSet,
     ffi::c_void,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, ToSocketAddrs},
     os::windows::ffi::OsStrExt,
     path::Path,
     ptr, slice,
@@ -29,8 +29,9 @@ use windows_sys::{
                 FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_ARRAY16,
                 FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
                 FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-                FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16, FWP_UINT32, FWP_UINT64,
-                FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
+                FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_RANGE, FWP_RANGE0,
+                FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_VALUE0,
+                FWP_VALUE0_0,
             },
         },
         System::Rpc::RPC_C_AUTHN_WINNT,
@@ -40,6 +41,14 @@ use windows_sys::{
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x71a02bd1_d772_4e4c_9982_3ff184eb02f7);
 const WARPY_INTERFACE_ALIAS: &str = "warpy-tun";
 pub(crate) const COMPETING_VPN_ERROR: &str = "ANOTHER_VPN_ACTIVE";
+pub(crate) const KILL_SWITCH_SPLIT_CONFLICT: &str = "KILL_SWITCH_SPLIT_CONFLICT";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DirectEndpoint {
+    address: IpAddr,
+    first_port: u16,
+    last_port: u16,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum KillSwitchState {
@@ -96,15 +105,11 @@ impl VpnKillSwitch {
         core_path: &Path,
         config: &str,
     ) -> Result<KillSwitchState, String> {
+        check_kill_switch_routes(config)?;
         let interfaces = tunnel_interfaces()?;
         if let Some(interface) = interfaces.competing.first() {
             self.session = None;
             self.state = KillSwitchState::Suppressed(interface.clone());
-            return Ok(self.state.clone());
-        }
-        if config_requires_unfiltered_direct_traffic(config)? {
-            self.session = None;
-            self.state = KillSwitchState::Suppressed("split-tunneling".to_string());
             return Ok(self.state.clone());
         }
         if self.session.is_some() {
@@ -202,7 +207,7 @@ impl WfpSession {
         core_path: &Path,
         warpy_luid: u64,
         warpy_index: u32,
-        endpoints: &[SocketAddr],
+        endpoints: &[DirectEndpoint],
     ) -> Result<Self, String> {
         let mut session_name = wide("Warpy Kill Switch");
         let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
@@ -234,7 +239,7 @@ impl WfpSession {
         core_path: &Path,
         warpy_luid: u64,
         warpy_index: u32,
-        endpoints: &[SocketAddr],
+        endpoints: &[DirectEndpoint],
     ) -> Result<(), String> {
         let handle = self.raw();
         check_wfp(
@@ -266,11 +271,13 @@ impl WfpSession {
                 (FWPM_LAYER_OUTBOUND_IPPACKET_V4, "packet IPv4", false),
                 (FWPM_LAYER_OUTBOUND_IPPACKET_V6, "packet IPv6", true),
             ] {
-                for endpoint in endpoints
+                let addresses: BTreeSet<_> = endpoints
                     .iter()
-                    .filter(|endpoint| endpoint.is_ipv6() == ipv6)
-                {
-                    add_endpoint_address_permit(handle, layer, suffix, endpoint)?;
+                    .map(|endpoint| endpoint.address)
+                    .filter(|address| address.is_ipv6() == ipv6)
+                    .collect();
+                for address in addresses {
+                    add_endpoint_address_permit(handle, layer, suffix, address)?;
                 }
                 add_loopback_permit(handle, layer, suffix)?;
                 add_interface_index_permit(handle, layer, suffix, warpy_index)?;
@@ -282,7 +289,7 @@ impl WfpSession {
             ] {
                 for endpoint in endpoints
                     .iter()
-                    .filter(|endpoint| endpoint.is_ipv6() == ipv6)
+                    .filter(|endpoint| endpoint.address.is_ipv6() == ipv6)
                 {
                     add_endpoint_permit(handle, layer, suffix, endpoint)?;
                 }
@@ -435,13 +442,12 @@ fn add_endpoint_permit(
     engine: HANDLE,
     layer: GUID,
     suffix: &str,
-    endpoint: &SocketAddr,
+    endpoint: &DirectEndpoint,
 ) -> Result<(), String> {
-    let port = endpoint.port();
     let mut ipv6 = FWP_BYTE_ARRAY16 {
         byteArray16: [0; 16],
     };
-    let address_value = match endpoint.ip() {
+    let address_value = match endpoint.address {
         IpAddr::V4(address) => FWP_CONDITION_VALUE0 {
             r#type: FWP_UINT32,
             Anonymous: FWP_CONDITION_VALUE0_0 {
@@ -458,6 +464,35 @@ fn add_endpoint_permit(
             }
         }
     };
+    let port_value = |port| FWP_VALUE0 {
+        r#type: FWP_UINT16,
+        Anonymous: FWP_VALUE0_0 { uint16: port },
+    };
+    let mut range = FWP_RANGE0 {
+        valueLow: port_value(endpoint.first_port),
+        valueHigh: port_value(endpoint.last_port),
+    };
+    let (port_match, port_condition) = if endpoint.first_port == endpoint.last_port {
+        (
+            FWP_MATCH_EQUAL,
+            FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT16,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    uint16: endpoint.first_port,
+                },
+            },
+        )
+    } else {
+        (
+            FWP_MATCH_RANGE,
+            FWP_CONDITION_VALUE0 {
+                r#type: FWP_RANGE_TYPE,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    rangeValue: &mut range,
+                },
+            },
+        )
+    };
     let mut conditions = [
         FWPM_FILTER_CONDITION0 {
             fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
@@ -466,17 +501,14 @@ fn add_endpoint_permit(
         },
         FWPM_FILTER_CONDITION0 {
             fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT16,
-                Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
-            },
+            matchType: port_match,
+            conditionValue: port_condition,
         },
     ];
     add_filter(
         engine,
         layer,
-        &format!("Warpy endpoint {endpoint} {suffix}"),
+        &format!("Warpy endpoint {} {suffix}", endpoint.address),
         FWP_ACTION_PERMIT,
         15,
         &mut conditions,
@@ -487,12 +519,12 @@ fn add_endpoint_address_permit(
     engine: HANDLE,
     layer: GUID,
     suffix: &str,
-    endpoint: &SocketAddr,
+    address: IpAddr,
 ) -> Result<(), String> {
     let mut ipv6 = FWP_BYTE_ARRAY16 {
         byteArray16: [0; 16],
     };
-    let address_value = match endpoint.ip() {
+    let address_value = match address {
         IpAddr::V4(address) => FWP_CONDITION_VALUE0 {
             r#type: FWP_UINT32,
             Anonymous: FWP_CONDITION_VALUE0_0 {
@@ -517,7 +549,7 @@ fn add_endpoint_address_permit(
     add_filter(
         engine,
         layer,
-        &format!("Warpy endpoint {} {suffix}", endpoint.ip()),
+        &format!("Warpy endpoint {address} {suffix}"),
         FWP_ACTION_PERMIT,
         15,
         slice::from_mut(&mut condition),
@@ -612,19 +644,20 @@ fn wide_os(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
-fn allowed_direct_endpoints(config: &str) -> Result<Vec<SocketAddr>, String> {
+fn allowed_direct_endpoints(config: &str) -> Result<Vec<DirectEndpoint>, String> {
     let config: serde_json::Value = serde_json::from_str(config)
         .map_err(|error| format!("Не удалось прочитать адреса kill switch: {error}"))?;
     let mut endpoints = BTreeSet::new();
 
-    let outbounds = config
-        .get("outbounds")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "В конфигурации отсутствуют VPN-серверы".to_string())?;
-    let proxy = outbounds
-        .iter()
-        .find(|outbound| outbound.get("tag").and_then(serde_json::Value::as_str) == Some("proxy"))
-        .ok_or_else(|| "В конфигурации отсутствует VPN-сервер".to_string())?;
+    let outbound_for = |tag: &str| {
+        ["outbounds", "endpoints"]
+            .iter()
+            .filter_map(|section| config.get(section)?.as_array())
+            .flatten()
+            .find(|outbound| outbound["tag"].as_str() == Some(tag))
+    };
+    let proxy =
+        outbound_for("proxy").ok_or_else(|| "В конфигурации отсутствует VPN-сервер".to_string())?;
 
     if proxy.get("type").and_then(serde_json::Value::as_str) == Some("selector") {
         let selected_tags = proxy
@@ -632,16 +665,15 @@ fn allowed_direct_endpoints(config: &str) -> Result<Vec<SocketAddr>, String> {
             .and_then(serde_json::Value::as_array)
             .ok_or_else(|| "Selector VPN не содержит серверов".to_string())?;
         for tag in selected_tags.iter().filter_map(serde_json::Value::as_str) {
-            let outbound = outbounds
-                .iter()
-                .find(|outbound| {
-                    outbound.get("tag").and_then(serde_json::Value::as_str) == Some(tag)
-                })
+            let outbound = outbound_for(tag)
                 .ok_or_else(|| format!("Selector VPN ссылается на неизвестный сервер {tag}"))?;
-            add_config_endpoint(&mut endpoints, outbound, None)?;
+            add_outbound_endpoints(&mut endpoints, outbound)?;
         }
     } else {
-        add_config_endpoint(&mut endpoints, proxy, None)?;
+        add_outbound_endpoints(&mut endpoints, proxy)?;
+    }
+    if endpoints.is_empty() {
+        return Err("Не удалось определить разрешённые адреса kill switch".to_string());
     }
 
     if let Some(servers) = config
@@ -650,15 +682,22 @@ fn allowed_direct_endpoints(config: &str) -> Result<Vec<SocketAddr>, String> {
     {
         for server in servers {
             if server.get("detour").is_none() {
-                add_config_endpoint(&mut endpoints, server, Some(53))?;
+                if let Some(host) = server["server"].as_str() {
+                    let port = config_port(&server["server_port"]).unwrap_or(53);
+                    add_config_endpoint(&mut endpoints, host, &[(port, port)])?;
+                }
             }
         }
     }
 
-    if endpoints.is_empty() {
-        return Err("Не удалось определить разрешённые адреса kill switch".to_string());
-    }
     Ok(endpoints.into_iter().collect())
+}
+
+pub(crate) fn check_kill_switch_routes(config: &str) -> Result<(), String> {
+    if config_requires_unfiltered_direct_traffic(config)? {
+        return Err(KILL_SWITCH_SPLIT_CONFLICT.to_string());
+    }
+    Ok(())
 }
 
 fn config_requires_unfiltered_direct_traffic(config: &str) -> Result<bool, String> {
@@ -690,40 +729,105 @@ fn config_requires_unfiltered_direct_traffic(config: &str) -> Result<bool, Strin
     Ok(requires_direct)
 }
 
-fn add_config_endpoint(
-    endpoints: &mut BTreeSet<SocketAddr>,
-    value: &serde_json::Value,
-    default_port: Option<u16>,
-) -> Result<(), String> {
-    let Some(server) = value.get("server").and_then(serde_json::Value::as_str) else {
-        return Ok(());
-    };
-    let port = value
-        .get("server_port")
-        .and_then(serde_json::Value::as_u64)
+fn config_port(value: &serde_json::Value) -> Option<u16> {
+    value
+        .as_u64()
         .and_then(|port| u16::try_from(port).ok())
-        .or(default_port)
-        .ok_or_else(|| format!("Не указан порт сервера {server}"))?;
+        .filter(|port| *port != 0)
+}
 
-    if let Ok(address) = server.parse::<IpAddr>() {
-        endpoints.insert(SocketAddr::new(address, port));
-        return Ok(());
+pub(crate) fn hysteria_port_range(range: &str) -> Option<(u16, u16)> {
+    let (first, last) = range.split_once(':')?;
+    let first = if first.is_empty() {
+        1
+    } else {
+        first.parse().ok()?
+    };
+    let last = if last.is_empty() {
+        u16::MAX
+    } else {
+        last.parse().ok()?
+    };
+    (first != 0 && first <= last).then_some((first, last))
+}
+
+fn add_outbound_endpoints(
+    endpoints: &mut BTreeSet<DirectEndpoint>,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    if value["type"] == "wireguard" {
+        if let Some(peers) = value["peers"].as_array().filter(|peers| !peers.is_empty()) {
+            for peer in peers {
+                let host = peer["address"]
+                    .as_str()
+                    .ok_or("Не указан адрес узла WireGuard")?;
+                let port = config_port(&peer["port"]).ok_or("Не указан порт узла WireGuard")?;
+                add_config_endpoint(endpoints, host, &[(port, port)])?;
+            }
+            return Ok(());
+        }
     }
+    let Some(server) = value["server"].as_str() else {
+        return Err("Не указан адрес VPN-сервера".to_string());
+    };
+    if value["type"] == "hysteria2" {
+        let ports = &value["server_ports"];
+        let mut ranges = Vec::new();
+        for range in ports
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(ports.is_string().then_some(ports))
+        {
+            let bounds = range
+                .as_str()
+                .and_then(hysteria_port_range)
+                .ok_or("Некорректный диапазон портов Hysteria2")?;
+            ranges.push(bounds);
+        }
+        if !ranges.is_empty() {
+            return add_config_endpoint(endpoints, server, &ranges);
+        }
+    }
+    let port = config_port(&value["server_port"])
+        .ok_or_else(|| format!("Не указан порт сервера {server}"))?;
+    add_config_endpoint(endpoints, server, &[(port, port)])
+}
 
-    let resolved = (server, port)
+fn add_config_endpoint(
+    endpoints: &mut BTreeSet<DirectEndpoint>,
+    server: &str,
+    ports: &[(u16, u16)],
+) -> Result<(), String> {
+    let resolved = (server, 0)
         .to_socket_addrs()
         .map_err(|error| format!("Не удалось определить IP сервера {server}: {error}"))?;
-    endpoints.extend(resolved);
+    for address in resolved {
+        endpoints.extend(ports.iter().map(|&(first_port, last_port)| DirectEndpoint {
+            address: address.ip(),
+            first_port,
+            last_port,
+        }));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed_direct_endpoints, config_requires_unfiltered_direct_traffic,
-        looks_like_vpn_interface, tunnel_interfaces, KillSwitchState, VpnKillSwitch,
+        allowed_direct_endpoints, check_kill_switch_routes, looks_like_vpn_interface,
+        tunnel_interfaces, DirectEndpoint, KillSwitchState, VpnKillSwitch,
+        KILL_SWITCH_SPLIT_CONFLICT,
     };
-    use std::{net::SocketAddr, path::Path};
+    use std::path::Path;
+
+    fn endpoint(address: &str, first_port: u16, last_port: u16) -> DirectEndpoint {
+        DirectEndpoint {
+            address: address.parse().unwrap(),
+            first_port,
+            last_port,
+        }
+    }
 
     #[test]
     fn recognizes_common_vpn_interfaces() {
@@ -732,6 +836,40 @@ mod tests {
         assert!(looks_like_vpn_interface("WireGuard Tunnel"));
         assert!(!looks_like_vpn_interface("Ethernet"));
         assert!(!looks_like_vpn_interface("Wi-Fi"));
+    }
+
+    #[test]
+    fn extracts_direct_wireguard_peer_and_hysteria2_hopping_endpoints() {
+        let config = r#"{
+          "outbounds": [
+            {"type":"selector","tag":"proxy","outbounds":["wg","hy"]},
+            {"type":"hysteria2","tag":"hy","server":"192.0.2.1","server_ports":["20000:20010"]}
+          ],
+          "endpoints": [
+            {"type":"wireguard","tag":"wg","peers":[
+              {"address":"192.0.2.2","port":51820},
+              {"address":"2001:db8::1","port":51821}
+            ]}
+          ]
+        }"#;
+        assert_eq!(
+            allowed_direct_endpoints(config).unwrap(),
+            [
+                endpoint("192.0.2.1", 20000, 20010),
+                endpoint("192.0.2.2", 51820, 51820),
+                endpoint("2001:db8::1", 51821, 51821),
+            ]
+        );
+
+        let direct_wireguard = r#"{
+          "endpoints": [
+            {"type":"wireguard","tag":"proxy","peers":[{"address":"192.0.2.2","port":51820}]}
+          ]
+        }"#;
+        assert_eq!(
+            allowed_direct_endpoints(direct_wireguard).unwrap(),
+            [endpoint("192.0.2.2", 51820, 51820),]
+        );
     }
 
     #[test]
@@ -747,9 +885,13 @@ mod tests {
         }"#;
         let endpoints = allowed_direct_endpoints(config).expect("extract endpoints");
 
-        assert!(endpoints.contains(&"203.0.113.40:2443".parse::<SocketAddr>().unwrap()));
-        assert!(endpoints.contains(&"1.1.1.1:53".parse::<SocketAddr>().unwrap()));
-        assert!(!endpoints.contains(&"8.8.8.8:853".parse::<SocketAddr>().unwrap()));
+        assert_eq!(
+            endpoints,
+            [
+                endpoint("1.1.1.1", 53, 53),
+                endpoint("203.0.113.40", 2443, 2443),
+            ]
+        );
     }
 
     #[test]
@@ -766,9 +908,14 @@ mod tests {
         }"#;
         let endpoints = allowed_direct_endpoints(config).expect("extract selector endpoints");
 
-        assert!(endpoints.contains(&"203.0.113.40:2443".parse::<SocketAddr>().unwrap()));
-        assert!(endpoints.contains(&"203.0.113.11:8444".parse::<SocketAddr>().unwrap()));
-        assert!(endpoints.contains(&"1.1.1.1:53".parse::<SocketAddr>().unwrap()));
+        assert_eq!(
+            endpoints,
+            [
+                endpoint("1.1.1.1", 53, 53),
+                endpoint("203.0.113.11", 8444, 8444),
+                endpoint("203.0.113.40", 2443, 2443),
+            ]
+        );
     }
 
     #[test]
@@ -779,7 +926,7 @@ mod tests {
             {"ip_cidr":["203.0.113.10/32"],"action":"route","outbound":"direct"}
           ]}
         }"#;
-        assert!(!config_requires_unfiltered_direct_traffic(regular).unwrap());
+        check_kill_switch_routes(regular).unwrap();
 
         for config in [
             r#"{"route":{"final":"direct","rules":[]}}"#,
@@ -787,7 +934,10 @@ mod tests {
             r#"{"route":{"final":"proxy","rules":[{"domain_suffix":["example.com"],"action":"route","outbound":"direct"}]}}"#,
             r#"{"route":{"final":"proxy","rules":[{"ip_is_private":true,"action":"route","outbound":"direct"}]}}"#,
         ] {
-            assert!(config_requires_unfiltered_direct_traffic(config).unwrap());
+            assert_eq!(
+                check_kill_switch_routes(config).unwrap_err(),
+                KILL_SWITCH_SPLIT_CONFLICT
+            );
         }
     }
 

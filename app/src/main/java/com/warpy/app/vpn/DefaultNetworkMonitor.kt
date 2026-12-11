@@ -17,12 +17,14 @@ internal interface NetworkObserver {
     fun start()
     fun stop()
     fun currentState(): PhysicalNetworkState? = null
+    fun reportWifiFailure(observed: UpstreamIdentity) = Unit
 }
 
 internal data class PhysicalNetworkState(
     val network: Network,
     val capabilities: NetworkCapabilities,
     val linkProperties: LinkProperties?,
+    val wifiAtRisk: Boolean = false,
 )
 
 internal class DefaultNetworkMonitor(
@@ -38,6 +40,12 @@ internal class DefaultNetworkMonitor(
     private val candidates = linkedMapOf<Network, Candidate>()
     private var preferredNetwork: Network? = null
     private var started = false
+    private val handler = Handler(Looper.getMainLooper())
+    private var failedWifi: Network? = null
+    private var cellularRequest: ConnectivityManager.NetworkCallback? = null
+    private val expireFallback = Runnable {
+        updateCandidates { clearFallback() }
+    }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = updateCandidates {
@@ -51,7 +59,23 @@ internal class DefaultNetworkMonitor(
             network: Network,
             capabilities: NetworkCapabilities,
         ) = updateCandidates {
-            candidates.getOrPut(network, ::Candidate).capabilities = capabilities
+            val candidate = candidates.getOrPut(network, ::Candidate)
+            candidate.capabilities = capabilities
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            ) {
+                candidate.weakSignal = weakWifiSignal(capabilities.signalStrength, candidate.weakSignal)
+            }
+        }
+
+        override fun onLosing(network: Network, maxMsToLive: Int) = updateCandidates {
+            val candidate = candidates[network] ?: return@updateCandidates
+            candidate.losing = true
+            handler.postDelayed({
+                updateCandidates {
+                    if (candidates[network] === candidate) candidate.losing = false
+                }
+            }, maxMsToLive.toLong().coerceIn(5_000L, 30_000L))
         }
 
         override fun onLinkPropertiesChanged(
@@ -94,7 +118,11 @@ internal class DefaultNetworkMonitor(
         val nextState = candidates
             .mapNotNull { (network, candidate) ->
                 val capabilities = candidate.capabilities ?: return@mapNotNull null
-                PhysicalNetworkState(network, capabilities, candidate.linkProperties)
+                val atRisk = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    (candidate.weakSignal || candidate.losing ||
+                        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+                if (failedWifi == network && !atRisk) clearFallback()
+                PhysicalNetworkState(network, capabilities, candidate.linkProperties, atRisk)
                     .takeIf { it.isCandidate(candidate.blocked) }
             }
             .maxByOrNull { state ->
@@ -106,6 +134,7 @@ internal class DefaultNetworkMonitor(
                     isMetered = !state.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
                     isCurrent = state.network == currentNetwork,
                     isSystemPreferred = state.network == preferredNetwork,
+                    wifiProbeFailed = state.network == failedWifi,
                 )
             }
 
@@ -124,6 +153,36 @@ internal class DefaultNetworkMonitor(
             )
         }
         onNetworkChanged()
+    }
+
+    // Observing cellular networks does not bring up a dormant data connection.
+    // Request one briefly, only after the actual VPN path on fading Wi-Fi failed.
+    @Synchronized
+    override fun reportWifiFailure(observed: UpstreamIdentity) {
+        val state = activeState ?: return
+        if (!started || !state.wifiAtRisk || state.toIdentity() != observed || failedWifi == state.network) return
+        clearFallback()
+        failedWifi = state.network
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val lease = object : ConnectivityManager.NetworkCallback() {}
+        runCatching {
+            connectivity.requestNetwork(request, lease, handler)
+            cellularRequest = lease
+        }.onFailure { Log.w(TAG, "Mobile fallback unavailable", it) }
+        handler.postDelayed(expireFallback, 60_000L)
+        Log.i(TAG, "Checking cellular fallback after Wi-Fi tunnel failure")
+        publishBestNetwork()
+    }
+
+    private fun clearFallback() {
+        handler.removeCallbacks(expireFallback)
+        failedWifi = null
+        cellularRequest?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+        cellularRequest = null
     }
 
     @Synchronized
@@ -162,6 +221,8 @@ internal class DefaultNetworkMonitor(
     override fun stop() {
         if (!started) return
         started = false
+        clearFallback()
+        handler.removeCallbacksAndMessages(null)
         runCatching {
             connectivity.unregisterNetworkCallback(callback)
         }.onFailure {
@@ -183,12 +244,33 @@ internal class DefaultNetworkMonitor(
         var capabilities: NetworkCapabilities? = null,
         var linkProperties: LinkProperties? = null,
         var blocked: Boolean = false,
+        var weakSignal: Boolean = false,
+        var losing: Boolean = false,
     )
 
     private companion object {
         const val TAG = "DefaultNetworkMonitor"
     }
 }
+
+internal fun selectPhysicalNetwork(connectivity: ConnectivityManager, current: Network? = null): Network? =
+    connectivity.allNetworks
+        .mapNotNull { network ->
+            val caps = connectivity.getNetworkCapabilities(network) ?: return@mapNotNull null
+            PhysicalNetworkState(network, caps, connectivity.getLinkProperties(network))
+                .takeIf { it.isCandidate() }
+        }
+        .maxByOrNull { (network, caps) ->
+            physicalNetworkPriority(
+                isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                hasEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                isCurrent = network == current,
+            )
+        }
+        ?.network
 
 internal fun PhysicalNetworkState.isCandidate(isBlocked: Boolean = false): Boolean =
     !linkProperties?.interfaceName.isNullOrBlank() && isHandoverCandidatePhysicalNetwork(
@@ -211,4 +293,5 @@ internal fun PhysicalNetworkState.toIdentity(): UpstreamIdentity = UpstreamIdent
     defaultRoutes = linkProperties?.routes.orEmpty().filter { it.isDefaultRoute }
         .map { "${it.destination}:${it.gateway?.hostAddress.orEmpty()}" }.toSet(),
     isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+    wifiAtRisk = wifiAtRisk,
 )

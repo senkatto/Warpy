@@ -52,6 +52,7 @@ import com.warpy.app.vpn.session.TunnelValidationRequest
 import com.warpy.app.vpn.session.TunnelValidator
 import com.warpy.app.vpn.session.UdpDnsExchanger
 import com.warpy.app.vpn.session.ValidationReason
+import com.warpy.app.vpn.session.VpnProbeNetwork
 import com.warpy.app.vpn.session.VpnSessionEvent
 import com.warpy.app.vpn.session.VpnSessionOperations
 import com.warpy.app.vpn.session.VpnSessionReducer
@@ -61,6 +62,7 @@ import com.warpy.app.vpn.session.VpnSessionPublication
 import com.warpy.app.vpn.session.VpnSessionPublicationCodec
 import com.warpy.app.vpn.session.PublishedVpnStatus
 import com.warpy.app.vpn.session.toPublication
+import com.warpy.app.vpn.session.validateSession
 import com.hiddify.core.libbox.CommandClientHandler
 import com.hiddify.core.libbox.CommandClientOptions
 import com.hiddify.core.libbox.CommandServer
@@ -149,11 +151,12 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
     private var lastWakeProbeAt = 0L
-    private var networkMonitor: NetworkObserver? = null
+    @Volatile private var networkMonitor: NetworkObserver? = null
     private var screenReceiver: BroadcastReceiver? = null
     private val wakeProbeJobOwner = CancellableJobOwner(serviceScope)
     private val tunnelWatchdogJobOwner = CancellableJobOwner(serviceScope)
     private val networkChangeJobOwner = CancellableJobOwner(serviceScope)
+    private val trafficStatsJobOwner = CancellableJobOwner(serviceScope)
     private val serviceHandler = Handler(Looper.getMainLooper())
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val powerManager by lazy { getSystemService(PowerManager::class.java) }
@@ -283,7 +286,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             ACTION_STOP -> {
                 explicitStopRequested = true
                 if (hasCoreResources() || sessionRuntime != null) {
-                    stopCore(clearSavedConfig = true)
+                    stopCore(clearSavedConfig = true, startId = startId)
                 } else {
                     cancelWakeProbeWork()
                     saveLastConfig("")
@@ -527,18 +530,18 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             currentCoroutineContext().ensureActive()
             startForeground()
             ensureCoreResourceTransactionOpen()
-            upstreamNetwork = findUpstreamNetwork()
-            lastUpstreamIdentity = upstreamNetwork?.let { network ->
-                connectivity.getNetworkCapabilities(network)?.let { capabilities ->
-                    PhysicalNetworkState(
-                        network = network,
-                        capabilities = capabilities,
-                        linkProperties = connectivity.getLinkProperties(network),
-                    ).toIdentity()
-                }
-            }
-            Log.i(TAG, "upstream network=${upstreamNetwork}")
+            val initialNetwork = findUpstreamNetwork()
             registerStabilityWatchersInternal()
+            val network = findUpstreamNetwork() ?: initialNetwork ?: throw IOException("No physical network available")
+            updateUpstreamNetwork(network)
+            lastUpstreamIdentity = connectivity.getNetworkCapabilities(network)?.let { capabilities ->
+                PhysicalNetworkState(
+                    network = network,
+                    capabilities = capabilities,
+                    linkProperties = connectivity.getLinkProperties(network),
+                ).toIdentity()
+            }
+            Log.i(TAG, "upstream network=$network")
             ensureCoreResourceTransactionOpen()
 
             val startedCore = startCommandServer(settings.copy(activeProfileIndex = requestedIndex))
@@ -552,7 +555,8 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             ensureCoreResourceTransactionOpen()
             setActiveOutboundTag(requestedTag)
         } catch (error: Throwable) {
-            stopCoreInternalSync()
+            // The actor may need to keep this foreground service alive while waiting to retry.
+            stopCoreInternalSync(removeForeground = false)
             throw error
         }
     }
@@ -589,15 +593,16 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             delay(3_000)
         }
 
-        val isValid = runConnectionProbe()
+        val isValid = if (reason == ValidationReason.Recovery) probeForRecovery() else runConnectionProbe()
 
         return if (isValid) {
             startStatusUpdates()
             SessionValidationResult(succeeded = true)
         } else {
-            val failure = if (reason == ValidationReason.Initial) {
+            val hasUpstream = findUpstreamNetwork() != null
+            val failure = if (reason == ValidationReason.Initial || !hasUpstream) {
                 classifyInitialValidationFailure(
-                    hasValidatedNetwork = findUpstreamNetwork() != null,
+                    hasValidatedNetwork = hasUpstream,
                     probeFailure = lastProbeFailure,
                 )
             } else {
@@ -620,31 +625,45 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         readTimeoutMillis: Int = INITIAL_PROBE_TIMEOUT_MS,
     ): Boolean = probeMutex.withLock {
         lastProbeFailure = null
-        if (!hasActiveVpnTunnel()) {
-            lastProbeFailure = "Android VPN interface is unavailable"
-            return false
-        }
+        var probedNetwork: Network? = null
         val proxyConfig = localProxyConfig ?: return false
-        val result = tunnelValidator.validate(
+        val observed = networkMonitor?.currentState()
+            ?.takeIf { it.wifiAtRisk && it.network == upstreamNetwork }?.toIdentity()
+        val result = tunnelValidator.validateSession(
             TunnelValidationRequest(
                 proxy = proxyConfig,
                 maxAttempts = maxRetries,
                 connectTimeoutMillis = connectTimeoutMillis,
                 readTimeoutMillis = readTimeoutMillis,
             ),
-        )
-        result.attempts.forEachIndexed { index, attempt ->
-            if (attempt.statusCode != null) {
-                Log.i(TAG, "Honest probe response on attempt ${index + 1}, code=${attempt.statusCode}")
-            } else if (attempt.failure != null) {
-                Log.w(TAG, "Honest probe failed on attempt ${index + 1}: ${attempt.failure}")
+        ) {
+            activeVpnNetwork()?.let { network ->
+                probedNetwork = network
+                VpnProbeNetwork(network.socketFactory) { host -> network.getAllByName(host).toList() }
             }
         }
-        lastProbeFailure = result.lastFailure?.let(::stripAnsi)
-        result.isValid && hasActiveVpnTunnel()
+        for ((path, validation) in listOf("proxy" to result.proxy, "tun" to result.vpn)) {
+            validation?.attempts?.forEachIndexed { index, attempt ->
+                if (attempt.statusCode != null) {
+                    Log.i(TAG, "Honest probe response on attempt ${index + 1}, code=${attempt.statusCode}, path=$path")
+                } else if (attempt.failure != null) {
+                    Log.w(TAG, "Honest probe failed on attempt ${index + 1}, path=$path: ${attempt.failure}")
+                }
+            }
+        }
+        lastProbeFailure = result.failedPath?.let { path ->
+            val detail = (result.vpn ?: result.proxy)?.lastFailure ?: "no HTTP 204 response"
+            "$path: ${stripAnsi(detail)}"
+        }
+        val active = activeVpnNetwork()
+        val sameTunnel = active != null && probedNetwork == active
+        if (!result.isValid && (sameTunnel || result.proxy?.isValid == false) && observed != null && stabilityMode) {
+            networkMonitor?.reportWifiFailure(observed)
+        }
+        result.isValid && sameTunnel
     }
 
-    private fun stopCore(clearSavedConfig: Boolean = false) {
+    private fun stopCore(clearSavedConfig: Boolean = false, startId: Int? = null) {
         cancelWakeProbeWork()
         if (clearSavedConfig) {
             saveLastConfig("")
@@ -652,7 +671,10 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         if (clearSavedConfig || explicitStopRequested) cancelKeepAlive()
         serviceScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            sessionRuntime().dispatch(VpnSessionEvent.StopRequested)
+            val result = sessionRuntime().dispatch(VpnSessionEvent.StopRequested)
+            if (startId != null && result.snapshot.state == VpnState.Stopped) {
+                stopSelf(startId)
+            }
         }
     }
 
@@ -733,9 +755,9 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             }
         }
 
-    private fun claimStatusClient(client: com.hiddify.core.libbox.CommandClient): Boolean =
+    private fun claimStatusClient(client: com.hiddify.core.libbox.CommandClient, server: CommandServer): Boolean =
         synchronized(coreResourceLock) {
-            if (!coreResourcesOpen || serviceDestroyed || !uiVisible || statusClient != null) {
+            if (!coreResourcesOpen || serviceDestroyed || !uiVisible || commandServer !== server || statusClient != null) {
                 false
             } else {
                 statusClient = client
@@ -769,7 +791,8 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun stopCoreInternalSync(removeForeground: Boolean = true) {
         wakeProbeJobOwner.cancel()
         tunnelWatchdogJobOwner.cancel()
-        networkChangeJobOwner.cancel()
+        if (removeForeground) networkChangeJobOwner.cancel()
+        trafficStatsJobOwner.cancel()
         val resources = synchronized(coreResourceLock) {
             coreResourcesOpen = false
             CoreResourcesToClose(
@@ -777,7 +800,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 commandServer = commandServer.also { commandServer = null },
                 tun = tun.also { tun = null },
                 screenReceiver = screenReceiver.also { screenReceiver = null },
-                networkMonitor = networkMonitor.also { networkMonitor = null },
+                networkMonitor = if (removeForeground) networkMonitor.also { networkMonitor = null } else null,
             ).also {
                 localProxyConfig = null
                 publishedLocalProxyConfig = null
@@ -798,7 +821,10 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         resources.screenReceiver?.let { runCatching { unregisterReceiver(it) } }
         resources.networkMonitor?.stop()
         upstreamNetwork = null
-        lastUpstreamIdentity = null
+        if (removeForeground) {
+            lastUpstreamIdentity = null
+            connectivity.bindProcessToNetwork(null)
+        }
         setActiveOutboundTag(null)
         if (removeForeground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -839,12 +865,16 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             return
         }
 
-        val sameConnection = identity?.hasSameConnection(lastUpstreamIdentity) == true
+        val previous = lastUpstreamIdentity
+        val sameConnection = identity?.hasSameConnection(previous) == true
         Log.i(TAG, "Physical network updated to $identity")
         lastUpstreamIdentity = identity
-        upstreamNetwork = state.network
         if (sameConnection) {
-            if (identity?.isValidated == true) scheduleWakeConnectionProbeInternal("network")
+            if (identity?.wifiAtRisk != previous?.wifiAtRisk && vpnState == VpnState.Connected) {
+                // Interrupt even a screen-off watchdog sleep when Wi-Fi starts to fade.
+                startTunnelWatchdog()
+            }
+            if (!state.wifiAtRisk && identity?.isValidated == true) scheduleWakeConnectionProbeInternal("network")
             return
         }
         Log.i(TAG, "Rebuilding VPN session for physical network handoff")
@@ -854,6 +884,11 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun updateUpstreamNetwork(network: Network) {
+        // Management sockets historically use the physical network. Only the
+        // explicit data-path probe is bound to the VPN network.
+        if (!connectivity.bindProcessToNetwork(network)) {
+            throw IOException("Could not bind Warpy to the physical network")
+        }
         upstreamNetwork = network
         runCatching { setUnderlyingNetworks(arrayOf(network)) }
             .onFailure { Log.w(TAG, "failed to set VPN underlying network", it) }
@@ -1227,7 +1262,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         return ConnectionRecoveryResult.Succeeded(runtimeTag)
     }
 
-    private fun hasActiveVpnTunnel(): Boolean {
+    private fun activeVpnNetwork(): Network? {
         val descriptorValid = synchronized(coreResourceLock) {
             tun?.let { descriptor ->
                 runCatching {
@@ -1235,14 +1270,19 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 }.getOrDefault(false)
             } == true
         }
-        if (!descriptorValid) return false
+        if (!descriptorValid) return null
 
-        return connectivity.allNetworks.any { network ->
-            connectivity.getNetworkCapabilities(network)
-                ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true &&
+        // A retired and a replacement TUN may briefly be visible together.
+        return connectivity.allNetworks.singleOrNull { network ->
+            val caps = connectivity.getNetworkCapabilities(network) ?: return@singleOrNull false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                (Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+                    caps.ownerUid < 0 || caps.ownerUid == android.os.Process.myUid()) &&
                 !connectivity.getLinkProperties(network)?.interfaceName.isNullOrBlank()
         }
     }
+
+    private fun hasActiveVpnTunnel(): Boolean = activeVpnNetwork() != null
 
     private suspend fun probeForRecovery(): Boolean = runConnectionProbe(
         maxRetries = RECOVERY_PROBE_RETRIES,
@@ -1451,13 +1491,11 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 .distinct()
 
             if (includePackages.isNotEmpty()) {
-                includePackages.forEach {
+                (includePackages + packageName).forEach {
                     runCatching { builder.addAllowedApplication(it) }
                         .onFailure { error -> if (error is NameNotFoundException) Log.w(TAG, "missing app $it") }
                 }
             } else {
-                runCatching { builder.addDisallowedApplication(packageName) }
-                    .onFailure { error -> Log.w(TAG, "cannot exclude own package from VPN", error) }
                 excludePackages.forEach {
                     runCatching { builder.addDisallowedApplication(it) }
                         .onFailure { error -> if (error is NameNotFoundException) Log.w(TAG, "missing app $it") }
@@ -1480,7 +1518,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun autoDetectInterfaceControl(fd: Int) {
         if (!protect(fd)) throw IOException("Failed to protect VPN socket")
-        val network = findUpstreamNetwork() ?: throw IOException("No physical network available")
+        val network = upstreamNetwork ?: throw IOException("No physical network available")
         // Duplicate the descriptor so closing the Java wrapper cannot close the core's socket.
         ParcelFileDescriptor.fromFd(fd).use { descriptor ->
             network.bindSocket(descriptor.fileDescriptor)
@@ -1649,34 +1687,37 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun refreshTrafficStatsSubscription() {
         serviceScope.launch {
-            stateMutex.withLock {
-                if (uiVisible && vpnState == VpnState.Connected && commandServer != null) {
-                    if (statusClient == null) startTrafficStats()
-                } else {
-                    stopTrafficStats()
-                }
+            if (uiVisible && vpnState == VpnState.Connected) {
+                startTrafficStats()
+            } else {
+                stopTrafficStats()
             }
         }
     }
 
     private fun startTrafficStats() {
-        val client = Libbox.newCommandClient(
-            TunnelStatusHandler(),
-            CommandClientOptions().apply {
-                addCommand(Libbox.CommandStatus)
-                statusInterval = STATUS_INTERVAL_NANOS
-            },
-        )
-        runCatching {
-            client.connect()
-            if (!claimStatusClient(client)) {
-                runCatching { client.disconnect() }
-                return
+        val server = commandServer ?: return
+        if (statusClient != null || trafficStatsJobOwner.isActive()) return
+        trafficStatsJobOwner.launch {
+            val client = Libbox.newCommandClient(
+                TunnelStatusHandler(),
+                CommandClientOptions().apply {
+                    addCommand(Libbox.CommandStatus)
+                    statusInterval = STATUS_INTERVAL_NANOS
+                },
+            )
+            var claimed = false
+            try {
+                withContext(Dispatchers.IO) { client.connect() }
+                claimed = claimStatusClient(client, server)
+                if (claimed) Log.i(TAG, "Traffic statistics resumed for visible UI")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "sing-box traffic statistics are unavailable", error)
+            } finally {
+                if (!claimed) runCatching { client.disconnect() }
             }
-            Log.i(TAG, "Traffic statistics resumed for visible UI")
-        }.onFailure { error ->
-            runCatching { client.disconnect() }
-            Log.w(TAG, "sing-box traffic statistics are unavailable", error)
         }
     }
 
@@ -1686,6 +1727,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun stopTrafficStats() {
+        trafficStatsJobOwner.cancel()
         val client = synchronized(coreResourceLock) {
             statusClient.also { statusClient = null }
         }
@@ -1697,8 +1739,10 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         if (!stabilityMode) return
         tunnelWatchdogJobOwner.launch {
             var consecutiveFailures = 0
+            var successfulChecks = 0
             while (currentCoroutineContext().isActive) {
-                delay(tunnelWatchdogIntervalMillis(powerManager.isInteractive, consecutiveFailures))
+                val atRisk = networkMonitor?.currentState()?.wifiAtRisk == true
+                delay(tunnelWatchdogIntervalMillis(powerManager.isInteractive, consecutiveFailures, atRisk, successfulChecks))
                 if (serviceDestroyed ||
                     !loadShouldBeRunning() ||
                     vpnState != VpnState.Connected ||
@@ -1712,16 +1756,19 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 val snapshot = runtime.snapshot()
                 if (snapshot.state != VpnState.Connected || !snapshot.shouldRun) continue
                 val hasUpstream = findUpstreamNetwork() != null
+                val timeout = if (atRisk) 1_200 else TUNNEL_WATCHDOG_PROBE_TIMEOUT_MS
                 val isValid = hasUpstream && runConnectionProbe(
                     maxRetries = TUNNEL_WATCHDOG_PROBE_RETRIES,
-                    connectTimeoutMillis = TUNNEL_WATCHDOG_PROBE_TIMEOUT_MS,
-                    readTimeoutMillis = TUNNEL_WATCHDOG_PROBE_TIMEOUT_MS,
+                    connectTimeoutMillis = timeout,
+                    readTimeoutMillis = timeout,
                 )
                 if (isValid) {
+                    successfulChecks++
                     consecutiveFailures = 0
                     continue
                 }
 
+                successfulChecks = 0
                 consecutiveFailures += 1
                 Log.w(TAG, "background tunnel probe failed ($consecutiveFailures/$TUNNEL_WATCHDOG_FAILURES)")
                 if (hasUpstream && consecutiveFailures < TUNNEL_WATCHDOG_FAILURES) continue
@@ -1887,23 +1934,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun findUpstreamNetwork(): Network? {
         networkMonitor?.let { return it.currentState()?.network }
-        return connectivity.allNetworks
-            .mapNotNull { network ->
-                val caps = connectivity.getNetworkCapabilities(network) ?: return@mapNotNull null
-                val state = PhysicalNetworkState(network, caps, connectivity.getLinkProperties(network))
-                (network to caps).takeIf { state.isCandidate() }
-            }
-            .maxByOrNull { (network, caps) ->
-                physicalNetworkPriority(
-                    isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-                    hasEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
-                    hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
-                    hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
-                    isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
-                    isCurrent = network == upstreamNetwork,
-                )
-            }
-            ?.first
+        return selectPhysicalNetwork(connectivity, upstreamNetwork)
     }
 
     private fun updateDefaultInterface(network: Network? = null) {

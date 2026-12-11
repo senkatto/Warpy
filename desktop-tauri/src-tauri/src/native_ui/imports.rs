@@ -1,4 +1,5 @@
 use super::config::{self, text};
+use crate::vpn_kill_switch::hysteria_port_range;
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
     Engine,
@@ -104,11 +105,16 @@ fn from_outbound(o: &Value) -> Option<Value> {
     } else {
         string(&o["server"])
     };
-    let port = if o["server_port"].is_null() {
+    let mut port = if o["server_port"].is_null() {
         number(&peer["port"])
     } else {
         number(&o["server_port"])
     };
+    if protocol == "hysteria2" && port == 0 {
+        if let Some(first) = strings(&o["server_ports"]).first() {
+            port = json!(hysteria_port_range(first)?.0);
+        }
+    }
     if host.is_empty() || !(1..=65535).contains(&port.as_i64()?) {
         return None;
     }
@@ -342,7 +348,8 @@ fn from_clash(o: &Value) -> Option<Value> {
         p["fp"] = fp.into();
     }
     let network = string(&o["network"]).to_lowercase();
-    let kind = if network.is_empty() || protocol == "hysteria2" {
+    let udp_based = matches!(protocol, "hysteria2" | "hysteria" | "tuic" | "wireguard");
+    let kind = if network.is_empty() || udp_based && network == "udp" {
         "tcp"
     } else {
         transport(&network)
@@ -392,7 +399,9 @@ fn from_clash(o: &Value) -> Option<Value> {
         ) {
             text(options, "mode")
         } else {
-            "stream-up"
+            super::assets()["contract"]["platforms"]["windows"]["xhttpDefaultMode"]
+                .as_str()
+                .unwrap_or("stream-one")
         }
     } else {
         ""
@@ -780,6 +789,48 @@ pub(super) fn profiles_equal(a: &[Value], b: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clash_xhttp_defaults_to_stream_one() {
+        let profile = from_clash(&json!({
+            "type":"vless", "server":"192.0.2.1", "port":443, "network":"xhttp",
+            "uuid":"00000000-0000-4000-8000-000000000001"
+        }))
+        .unwrap();
+        assert_eq!(profile["xhttpMode"], "stream-one");
+    }
+
+    #[test]
+    fn clash_accepts_udp_based_protocols() {
+        for protocol in ["hysteria2", "hysteria", "tuic", "wireguard"] {
+            let profile = from_clash(&json!({
+                "type":protocol, "server":"192.0.2.1", "port":443, "network":"udp",
+                "uuid":"00000000-0000-4000-8000-000000000001", "password":"pass",
+                "private-key":"private", "public-key":"public", "ip":"10.0.0.1/32"
+            }))
+            .unwrap_or_else(|| panic!("Failed to import {protocol}"));
+            assert_eq!(profile["protocol"], protocol);
+        }
+    }
+
+    #[test]
+    fn imports_hysteria2_with_only_hopping_ports_and_can_share_it() {
+        let profile = from_outbound(&json!({
+            "type":"hysteria2", "server":"192.0.2.1", "password":"pass",
+            "server_ports":["20000:20010", "21000:21000"], "tls":{"enabled":true}
+        }))
+        .unwrap();
+        assert_eq!(profile["port"], 20000);
+        let reparsed = config::parse_link(&config::share_link(&profile).unwrap()).unwrap();
+        assert_eq!(reparsed["serverPorts"], "20000:20010,21000:21000");
+        let built = config::single(&reparsed, &json!({})).unwrap();
+        assert!(built["outbounds"][0].get("server_port").is_none());
+        assert_eq!(
+            built["outbounds"][0]["server_ports"],
+            json!(["20000:20010", "21000:21000"])
+        );
+    }
+
     #[test]
     fn rust_imports_preserve_legacy_regression_cases() {
         let cases: Vec<Value> =

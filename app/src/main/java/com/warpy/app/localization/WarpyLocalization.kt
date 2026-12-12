@@ -22,6 +22,7 @@ internal object WarpyLocalization {
         "Выберите приложения для туннелирования" to "Select applications for tunneling",
         "проверка…" to "checking…",
         "недоступен" to "unavailable",
+        "нет замера" to "no measurement",
         "не проверен" to "not checked",
         "выбран" to "selected",
         "Выбрать режим туннелирования" to "Select tunneling mode",

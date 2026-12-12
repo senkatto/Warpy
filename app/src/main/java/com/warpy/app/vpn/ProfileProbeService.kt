@@ -3,7 +3,9 @@ package com.warpy.app.vpn
 import android.app.Service
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Network
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.hiddify.core.libbox.CommandServer
 import com.hiddify.core.libbox.CommandServerHandler
@@ -25,6 +27,7 @@ import com.warpy.app.model.AppSettings
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.UnknownHostException
 import java.util.UUID
@@ -41,11 +44,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
-import com.hiddify.core.libbox.NetworkInterface as BoxNetworkInterface
 
 class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var server: CommandServer? = null
+    @Volatile private var probeNetwork: Network? = null
 
     private fun setupCore() {
         val root = File(filesDir, "profile-probe").apply { mkdirs() }
@@ -88,6 +91,7 @@ class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
             check(upstream != null && connectivity.bindProcessToNetwork(upstream)) {
                 "No physical network available for profile checks"
             }
+            probeNetwork = upstream
             setupCore()
             val port = ServerSocket().use { socket ->
                 socket.bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
@@ -118,11 +122,12 @@ class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
             throw cancelled
         } catch (error: Exception) {
             Log.w(TAG, "profile probe failed", error)
-            requestedIndices.forEach { publish(requestId, it, null) }
+            // A controller setup failure says nothing about the individual profiles.
         } finally {
             runCatching { server?.closeService() }
             runCatching { server?.close() }
             server = null
+            probeNetwork = null
             connectivity.bindProcessToNetwork(null)
             finish(startId, requestId)
         }
@@ -152,15 +157,25 @@ class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
 
     override fun onBind(intent: Intent?): IBinder? = null
     override fun openTun(options: TunOptions): Int = error("TUN is unavailable during profile checks")
-    override fun autoDetectInterfaceControl(fd: Int) = Unit
-    override fun usePlatformAutoDetectInterfaceControl(): Boolean = false
+    override fun autoDetectInterfaceControl(fd: Int) {
+        // Native sockets must use the selected uplink even when Warpy itself is tunneled.
+        ParcelFileDescriptor.fromFd(fd).use {
+            checkNotNull(probeNetwork).bindSocket(it.fileDescriptor)
+        }
+    }
+    override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
     override fun useProcFS(): Boolean = false
     override fun underNetworkExtension(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
     override fun clearDNSCache() = Unit
     override fun localDNSTransport(): LocalDNSTransport = LocalDnsTransport
     override fun readWIFIState(): WIFIState? = null
-    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) = Unit
+    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        val name = checkNotNull(connectivity.getLinkProperties(checkNotNull(probeNetwork))?.interfaceName)
+        val index = checkNotNull(NetworkInterface.getByName(name)).index
+        listener?.updateDefaultInterface(name, index, false, false)
+    }
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) = Unit
     override fun sendNotification(notification: Notification?) = Unit
     override fun systemCertificates(): StringIterator = EmptyStringIterator
@@ -171,7 +186,8 @@ class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
         destinationAddress: String?,
         destinationPort: Int,
     ): ConnectionOwner = error("Connection owner lookup is unavailable")
-    override fun getInterfaces(): NetworkInterfaceIterator = EmptyNetworkInterfaceIterator
+    override fun getInterfaces(): NetworkInterfaceIterator =
+        boxNetworkInterfaces(getSystemService(ConnectivityManager::class.java), arrayOf(checkNotNull(probeNetwork)))
     override fun serviceStop() = Unit
     override fun serviceReload() = Unit
     override fun setSystemProxyEnabled(isEnabled: Boolean) = Unit
@@ -199,11 +215,6 @@ class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
                 ctx.errorCode(3)
             }
         }
-    }
-
-    private object EmptyNetworkInterfaceIterator : NetworkInterfaceIterator {
-        override fun hasNext(): Boolean = false
-        override fun next(): BoxNetworkInterface = error("No values")
     }
 
     companion object {

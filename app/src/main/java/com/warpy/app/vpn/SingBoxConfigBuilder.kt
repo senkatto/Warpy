@@ -111,6 +111,7 @@ object SingBoxConfigBuilder {
             .put(
                 "route",
                 JSONObject()
+                    .put("auto_detect_interface", true)
                     .put("final", CoreContract.Tags.direct)
                     .put(
                         "default_domain_resolver",

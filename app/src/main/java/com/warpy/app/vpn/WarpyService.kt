@@ -1577,43 +1577,8 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         destinationPort: Int,
     ): ConnectionOwner = throw Exception("connection owner lookup unavailable")
 
-    override fun getInterfaces(): NetworkInterfaceIterator {
-        val networks = connectivity.allNetworks
-        val javaInterfaces = NetworkInterface.getNetworkInterfaces().toList()
-        val result = mutableListOf<BoxNetworkInterface>()
-        for (network in networks) {
-            val link = connectivity.getLinkProperties(network) ?: continue
-            val caps = connectivity.getNetworkCapabilities(network) ?: continue
-            val name = link.interfaceName ?: continue
-            val javaInterface = javaInterfaces.firstOrNull { it.name == name } ?: continue
-            result += BoxNetworkInterface().apply {
-                this.name = name
-                index = javaInterface.index
-                mtu = runCatching { javaInterface.mtu }.getOrDefault(1500)
-                dnsServer = StringArray(link.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') })
-                type = when {
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Libbox.InterfaceTypeWIFI
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Libbox.InterfaceTypeCellular
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
-                    else -> Libbox.InterfaceTypeOther
-                }
-                addresses = StringArray(javaInterface.interfaceAddresses.mapNotNull {
-                    val host = it.address?.hostAddress?.substringBefore('%') ?: return@mapNotNull null
-                    "$host/${it.networkPrefixLength}"
-                })
-                var interfaceFlags = 0
-                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                    interfaceFlags = OsConstants.IFF_UP or OsConstants.IFF_RUNNING
-                }
-                if (javaInterface.isLoopback) interfaceFlags = interfaceFlags or OsConstants.IFF_LOOPBACK
-                if (javaInterface.isPointToPoint) interfaceFlags = interfaceFlags or OsConstants.IFF_POINTOPOINT
-                if (javaInterface.supportsMulticast()) interfaceFlags = interfaceFlags or OsConstants.IFF_MULTICAST
-                flags = interfaceFlags
-                metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-            }
-        }
-        return NetworkInterfaceArray(result.iterator())
-    }
+    override fun getInterfaces(): NetworkInterfaceIterator =
+        boxNetworkInterfaces(connectivity, connectivity.allNetworks)
 
     private fun publishSessionSnapshot(snapshot: VpnSessionSnapshot) {
         publishSessionSnapshot(snapshot, stopWhenStopped = true)
@@ -1921,18 +1886,6 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private class StringArray(private val values: List<String>) : StringIterator {
-        private var index = 0
-        override fun len(): Int = values.size
-        override fun hasNext(): Boolean = index < values.size
-        override fun next(): String = values.getOrElse(index++) { "" }
-    }
-
-    private class NetworkInterfaceArray(private val iterator: Iterator<BoxNetworkInterface>) : NetworkInterfaceIterator {
-        override fun hasNext(): Boolean = iterator.hasNext()
-        override fun next(): BoxNetworkInterface = iterator.next()
-    }
-
     private fun findUpstreamNetwork(): Network? {
         networkMonitor?.let { return it.currentState()?.network }
         return selectPhysicalNetwork(connectivity, upstreamNetwork)
@@ -2110,4 +2063,56 @@ private fun StringIterator.toList(): List<String> {
         list.add(next())
     }
     return list
+}
+
+internal fun boxNetworkInterfaces(
+    connectivity: ConnectivityManager,
+    networks: Array<Network>,
+): NetworkInterfaceIterator {
+    val javaInterfaces = NetworkInterface.getNetworkInterfaces().toList()
+    val result = mutableListOf<BoxNetworkInterface>()
+    for (network in networks) {
+        val link = connectivity.getLinkProperties(network) ?: continue
+        val caps = connectivity.getNetworkCapabilities(network) ?: continue
+        val name = link.interfaceName ?: continue
+        val javaInterface = javaInterfaces.firstOrNull { it.name == name } ?: continue
+        result += BoxNetworkInterface().apply {
+            this.name = name
+            index = javaInterface.index
+            mtu = runCatching { javaInterface.mtu }.getOrDefault(1500)
+            dnsServer = StringArray(link.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') })
+            type = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Libbox.InterfaceTypeWIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Libbox.InterfaceTypeCellular
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
+                else -> Libbox.InterfaceTypeOther
+            }
+            addresses = StringArray(javaInterface.interfaceAddresses.mapNotNull {
+                val host = it.address?.hostAddress?.substringBefore('%') ?: return@mapNotNull null
+                "$host/${it.networkPrefixLength}"
+            })
+            var interfaceFlags = 0
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                interfaceFlags = OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+            }
+            if (javaInterface.isLoopback) interfaceFlags = interfaceFlags or OsConstants.IFF_LOOPBACK
+            if (javaInterface.isPointToPoint) interfaceFlags = interfaceFlags or OsConstants.IFF_POINTOPOINT
+            if (javaInterface.supportsMulticast()) interfaceFlags = interfaceFlags or OsConstants.IFF_MULTICAST
+            flags = interfaceFlags
+            metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        }
+    }
+    return NetworkInterfaceArray(result.iterator())
+}
+
+private class StringArray(private val values: List<String>) : StringIterator {
+    private var index = 0
+    override fun len(): Int = values.size
+    override fun hasNext(): Boolean = index < values.size
+    override fun next(): String = values.getOrElse(index++) { "" }
+}
+
+private class NetworkInterfaceArray(private val iterator: Iterator<BoxNetworkInterface>) : NetworkInterfaceIterator {
+    override fun hasNext(): Boolean = iterator.hasNext()
+    override fun next(): BoxNetworkInterface = iterator.next()
 }

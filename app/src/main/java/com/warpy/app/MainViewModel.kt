@@ -54,12 +54,23 @@ data class MainUiState(
     val profileProbes: Map<Int, ProfileProbeResult> = emptyMap(),
 )
 
-enum class ProfileProbeStatus { Checking, Available, Unavailable }
+enum class ProfileProbeStatus { Checking, Available, Unavailable, NoMeasurement }
 
 data class ProfileProbeResult(
     val status: ProfileProbeStatus,
     val delayMillis: Int? = null,
+    val checkedAtMillis: Long = 0L,
 )
+
+internal fun ProfileProbeResult.isFresh(now: Long): Boolean =
+    status == ProfileProbeStatus.Available && now - checkedAtMillis in 0 until 180_000L
+
+internal fun Map<Int, ProfileProbeResult>.completedProbes() =
+    filterValues { it.status != ProfileProbeStatus.Checking }
+
+internal fun connectedProbeResult(delayMillis: Long?): ProfileProbeResult =
+    if (delayMillis == null) ProfileProbeResult(ProfileProbeStatus.NoMeasurement)
+    else ProfileProbeResult(ProfileProbeStatus.Available, delayMillis.coerceAtLeast(1).toInt())
 
 internal enum class ProfileRemovalRuntimeAction {
     Keep,
@@ -107,8 +118,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var updateCheckInFlight = false
     private var profileProbeRequest: ProfileProbeRequest? = null
     private var profileProbeJob: kotlinx.coroutines.Job? = null
-    private var profileProbeCheckedAt = 0L
-    private var profileProbeProfiles: List<VpnProfile> = emptyList()
     private val pendingProfileProbeIndices = linkedSetOf<Int>()
 
     init {
@@ -229,26 +238,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshProfileProbes(indices: List<Int>, force: Boolean = false) {
+    suspend fun measureConnectedProfile(): ProfileProbeResult {
+        val client = withContext(Dispatchers.IO) { runCatching { createSpeedTestClient() }.getOrNull() }
+        return connectedProbeResult(client?.let { measureHttpPing(it) })
+    }
+
+    fun refreshProfileProbes(indices: List<Int>) {
         val current = _state.value
         val profiles = current.settings.profiles
-        val requested = indices.filter { it in profiles.indices }.distinct()
+        val now = SystemClock.elapsedRealtime()
+        val requested = indices.distinct().filter { index ->
+            index in profiles.indices && current.profileProbes[index]?.isFresh(now) != true
+        }
         if (requested.isEmpty()) return
-        val fresh = profiles == profileProbeProfiles &&
-            SystemClock.elapsedRealtime() - profileProbeCheckedAt < PROFILE_PROBE_TTL_MS &&
-            requested.all { index ->
-                current.profileProbes[index]?.status?.let { it != ProfileProbeStatus.Checking } == true
-            }
-        if (!force && fresh) return
         val activeRequest = profileProbeRequest
         if (activeRequest != null) {
-            pendingProfileProbeIndices.addAll(if (force) requested else requested - activeRequest.indices.toSet())
+            pendingProfileProbeIndices.addAll(requested - activeRequest.indices.toSet())
             return
         }
 
         val request = ProfileProbeRequest(profiles.toList(), requested)
         profileProbeRequest = request
-        profileProbeProfiles = profiles.toList()
         _state.value = current.copy(
             profileProbes = current.profileProbes + requested.associateWith {
                 ProfileProbeResult(ProfileProbeStatus.Checking)
@@ -282,7 +292,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun applyProfileProbeResult(requestId: String, index: Int, delayMillis: Int) {
         if (profileProbeRequest?.accepts(requestId, index, _state.value.settings.profiles) != true) return
         val result = if (delayMillis > 0) {
-            ProfileProbeResult(ProfileProbeStatus.Available, delayMillis)
+            ProfileProbeResult(ProfileProbeStatus.Available, delayMillis, SystemClock.elapsedRealtime())
         } else {
             ProfileProbeResult(ProfileProbeStatus.Unavailable)
         }
@@ -294,20 +304,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         profileProbeRequest = null
         profileProbeJob?.cancel()
         profileProbeJob = null
-        profileProbeCheckedAt = SystemClock.elapsedRealtime()
-        _state.value = _state.value.copy(
-            profileProbes = _state.value.profileProbes.mapValues { (_, result) ->
-                if (result.status == ProfileProbeStatus.Checking) {
-                    ProfileProbeResult(ProfileProbeStatus.Unavailable)
-                } else {
-                    result
-                }
-            },
-        )
+        _state.value = _state.value.copy(profileProbes = _state.value.profileProbes.completedProbes())
         if (pendingProfileProbeIndices.isNotEmpty()) {
             val pending = pendingProfileProbeIndices.toList()
             pendingProfileProbeIndices.clear()
-            refreshProfileProbes(pending, force = true)
+            refreshProfileProbes(pending)
         }
     }
 
@@ -808,10 +809,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             settings = settings,
             profileProbes = if (profilesChanged) emptyMap() else _state.value.profileProbes,
         )
-        if (profilesChanged) {
-            profileProbeCheckedAt = 0L
-            profileProbeProfiles = emptyList()
-        }
     }
 
     private fun regenerateConfig() {
@@ -975,7 +972,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private companion object {
         const val STATS_INTERVAL_MS = 1000L
         const val PING_INTERVAL_MS = 10_000L
-        const val PROFILE_PROBE_TTL_MS = 3 * 60 * 1000L
         const val SPEED_TEST_PROXY_HOST = "127.0.0.1"
         const val SPEED_TEST_TIMEOUT_MS = 3_000
     }

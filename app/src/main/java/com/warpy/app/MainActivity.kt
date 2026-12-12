@@ -635,6 +635,8 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
             profiles = state.settings.profiles,
             activeIndex = displayedProfileIndex,
             probes = state.profileProbes,
+            connectedAt = state.diagnostics.connectedAtMillis.takeIf { state.diagnostics.status == VpnStatus.Connected },
+            measureConnected = viewModel::measureConnectedProfile,
             onRefreshProbes = { indices -> viewModel.refreshProfileProbes(indices) },
             onDismiss = { showProfiles = false },
             onSelect = onSelect@{ index ->
@@ -2050,6 +2052,8 @@ private fun ProfilesOverlay(
     profiles: List<VpnProfile>,
     activeIndex: Int,
     probes: Map<Int, ProfileProbeResult>,
+    connectedAt: Long?,
+    measureConnected: suspend () -> ProfileProbeResult,
     onRefreshProbes: (List<Int>) -> Unit,
     onDismiss: () -> Unit,
     onSelect: (Int) -> Unit,
@@ -2078,13 +2082,21 @@ private fun ProfilesOverlay(
         }
     }
 
-    LaunchedEffect(activeGroupName, profiles) {
+    // A separate dial can fail while the current session is carrying traffic.
+    val connectedIndex = activeIndex.takeIf { connectedAt != null }
+    var liveProbe by remember(activeGroupName, profiles, connectedIndex, connectedAt) {
+        mutableStateOf(ProfileProbeResult(ProfileProbeStatus.Checking))
+    }
+    LaunchedEffect(activeGroupName, profiles, connectedIndex, connectedAt) {
         val indices = if (activeGroupName == null) {
             ungrouped.map { it.first }
         } else {
             currentGroupItems.map { it.first }
         }
-        onRefreshProbes(indices)
+        onRefreshProbes(indices.filterNot { it == connectedIndex })
+        if (connectedIndex != null && connectedIndex in indices) {
+            liveProbe = measureConnected()
+        }
     }
 
     // Custom animation states
@@ -2180,7 +2192,7 @@ private fun ProfilesOverlay(
                             ProfileRow(
                                 profile = profile,
                                 selected = index == activeIndex,
-                                probe = probes[index],
+                                probe = if (index == connectedIndex) liveProbe else probes[index],
                                 onClick = { onSelect(index) },
                                 onShare = { onShare(profile) },
                                 onDelete = { onDelete(index) },
@@ -2242,7 +2254,7 @@ private fun ProfilesOverlay(
                                 ProfileRow(
                                     profile = profile,
                                     selected = index == activeIndex,
-                                    probe = probes[index],
+                                    probe = if (index == connectedIndex) liveProbe else probes[index],
                                     onClick = { onSelect(index) },
                                     onShare = { onShare(profile) },
                                     onDelete = { onDelete(index) },
@@ -2286,6 +2298,7 @@ private fun ProfileRow(
                 ProfileProbeStatus.Checking -> "проверка…"
                 ProfileProbeStatus.Available -> "${probe.delayMillis} мс"
                 ProfileProbeStatus.Unavailable -> "недоступен"
+                ProfileProbeStatus.NoMeasurement -> "нет замера"
                 null -> "не проверен"
             })
             Text(

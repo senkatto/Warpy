@@ -3,6 +3,7 @@ package com.warpy.app.data
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.warpy.app.model.AppSettings
@@ -13,6 +14,14 @@ import com.warpy.app.model.VpnProfile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+
+// The KTX edit extension discards the result needed for profile persistence.
+@SuppressLint("UseKtx")
+private inline fun SharedPreferences.commitChanges(update: SharedPreferences.Editor.() -> Unit): Boolean {
+    val editor = edit()
+    editor.update()
+    return editor.commit()
+}
 
 private const val PROFILES_SCHEMA_VERSION_KEY = "profilesSchemaVersion"
 private const val PROFILES_SCHEMA_VERSION = 6
@@ -120,7 +129,7 @@ class SettingsStore internal constructor(
             val plaintextJson = prefs.getString(PROFILES_JSON_KEY, null)
             if (plaintextJson != null && parseProfilesJson(plaintextJson).isSuccess) {
                 if (writeProfilesJson(plaintextJson, previousPrimary = null)) {
-                    prefs.edit().remove(PROFILES_JSON_KEY).commit()
+                    prefs.edit(commit = true) { remove(PROFILES_JSON_KEY) }
                 }
                 primaryJson = plaintextJson
             }
@@ -131,9 +140,7 @@ class SettingsStore internal constructor(
         )
         if (storedSnapshot.source == ProfilesSnapshotSource.Backup) {
             storedSnapshot.rawJson?.let { recoveredJson ->
-                secureStore.edit()
-                    .putString(PROFILES_JSON_KEY, recoveredJson)
-                    .commit()
+                secureStore.edit(commit = true) { putString(PROFILES_JSON_KEY, recoveredJson) }
             }
         }
 
@@ -169,9 +176,7 @@ class SettingsStore internal constructor(
 
         if (hasStoredSnapshot && (storedSchemaVersion < PROFILES_SCHEMA_VERSION || migratedParsed != parsed)) {
             if (writeProfiles(migratedParsed)) {
-                prefs.edit()
-                    .putInt(PROFILES_SCHEMA_VERSION_KEY, PROFILES_SCHEMA_VERSION)
-                    .commit()
+                prefs.edit(commit = true) { putInt(PROFILES_SCHEMA_VERSION_KEY, PROFILES_SCHEMA_VERSION) }
             }
         }
 
@@ -202,7 +207,7 @@ class SettingsStore internal constructor(
     fun save(settings: AppSettings): Boolean = synchronized(settingsLock) {
         if (!writeProfiles(settings.profiles)) return false
 
-        return prefs.edit().apply {
+        return prefs.commitChanges {
             putInt(PROFILES_SCHEMA_VERSION_KEY, PROFILES_SCHEMA_VERSION)
             putInt("activeProfileIndex", settings.activeProfileIndex.coerceIn(0, settings.profiles.lastIndex.coerceAtLeast(0)))
             putBoolean("adBlockEnabled", settings.adBlockEnabled)
@@ -217,7 +222,7 @@ class SettingsStore internal constructor(
             putStringSet("tunneledApps", settings.tunneledApps)
             putString("siteTunnelMode", settings.siteTunnelMode.name)
             putStringSet("tunneledSites", settings.tunneledSites)
-        }.commit()
+        }
     }
 
     internal fun saveSelectedProfile(index: Int, expected: AppSettings): Boolean = synchronized(settingsLock) {
@@ -227,7 +232,7 @@ class SettingsStore internal constructor(
             index !in current.profiles.indices
         ) return false
 
-        prefs.edit().putInt("activeProfileIndex", index).commit()
+        prefs.commitChanges { putInt("activeProfileIndex", index) }
     }
 
     private fun loadLanguage(): AppLanguage {
@@ -242,13 +247,13 @@ class SettingsStore internal constructor(
             }
         }
         if (stored != language.name) {
-            prefs.edit().putString("language", language.name).commit()
+            prefs.edit(commit = true) { putString("language", language.name) }
         }
         return language
     }
 
     fun markBlockQuicUserConfigured(): Boolean =
-        prefs.edit().putBoolean("blockQuicUserConfigured", true).commit()
+        prefs.commitChanges { putBoolean("blockQuicUserConfigured", true) }
 
     private fun loadLegacyProfile(): VpnProfile? {
         val protocol = prefs.getString("protocol", null)?.let { stored ->
@@ -287,20 +292,19 @@ class SettingsStore internal constructor(
         previousPrimary: String? = secureStore.getString(PROFILES_JSON_KEY, null),
     ): Boolean {
         if (parseProfilesJson(json).isFailure) return false
-        val editor = secureStore.edit()
-        if (previousPrimary != null &&
-            previousPrimary != json &&
-            parseProfilesJson(previousPrimary).isSuccess
-        ) {
-            editor.putString(PROFILES_JSON_BACKUP_KEY, previousPrimary)
+        return secureStore.commitChanges {
+            if (previousPrimary != null &&
+                previousPrimary != json &&
+                parseProfilesJson(previousPrimary).isSuccess
+            ) {
+                putString(PROFILES_JSON_BACKUP_KEY, previousPrimary)
+            }
+            putString(PROFILES_JSON_KEY, json)
         }
-        return editor
-            .putString(PROFILES_JSON_KEY, json)
-            .commit()
     }
 
     private fun removeLegacyProfile() {
-        prefs.edit().apply {
+        prefs.edit(commit = true) {
             remove("protocol")
             remove("name")
             remove("server")
@@ -321,7 +325,7 @@ class SettingsStore internal constructor(
             remove("hysteria2HopIntervalMax")
             remove("hysteria2UpMbps")
             remove("hysteria2DownMbps")
-        }.commit()
+        }
     }
 
     private companion object {

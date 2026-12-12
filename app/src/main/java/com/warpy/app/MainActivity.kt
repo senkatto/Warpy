@@ -15,6 +15,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -23,7 +24,6 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.service.quicksettings.TileService
 import android.view.RoundedCorner
-import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -172,6 +172,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.createBitmap
 import androidx.core.graphics.drawable.toBitmap
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -1878,7 +1879,7 @@ private fun rememberDisplayCornerRadii(fallbackRadius: Float): DisplayCornerRadi
     val view = LocalView.current
     val orientation = LocalConfiguration.current.orientation
     val fallback = remember(view, orientation, fallbackRadius) {
-        systemDisplayCornerRadii(view, fallbackRadius)
+        DisplayCornerRadii(fallbackRadius, fallbackRadius, fallbackRadius, fallbackRadius)
     }
     var radii by remember(view, orientation, fallback) { mutableStateOf(fallback) }
 
@@ -1906,27 +1907,6 @@ private fun rememberDisplayCornerRadii(fallbackRadius: Float): DisplayCornerRadi
     }
 
     return radii
-}
-
-private fun systemDisplayCornerRadii(view: View, fallbackRadius: Float): DisplayCornerRadii {
-    val resources = view.resources
-    fun systemDimension(name: String): Float? {
-        val id = resources.getIdentifier(name, "dimen", "android")
-        return id.takeIf { it != 0 }
-            ?.let(resources::getDimensionPixelSize)
-            ?.takeIf { it > 0 }
-            ?.toFloat()
-    }
-
-    val shared = systemDimension("rounded_corner_radius") ?: fallbackRadius
-    val top = systemDimension("rounded_corner_radius_top") ?: shared
-    val bottom = systemDimension("rounded_corner_radius_bottom") ?: shared
-    return DisplayCornerRadii(
-        topLeft = top,
-        topRight = top,
-        bottomRight = bottom,
-        bottomLeft = bottom,
-    )
 }
 
 private fun splitMetric(value: String, fallbackUnit: String): Pair<String, String> {
@@ -3623,7 +3603,7 @@ private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
 }
 
 private fun openBatteryOptimizationSettings(context: Context) {
-    val packageUri = Uri.parse("package:${context.packageName}")
+    val packageUri = "package:${context.packageName}".toUri()
     val requestIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
     val fallbackIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri)
     runCatching { context.startActivity(requestIntent) }
@@ -3666,7 +3646,7 @@ private fun loadAppIcon(packageManager: PackageManager, packageName: String): Im
             .toBitmap(width = APP_ICON_SIZE_PX, height = APP_ICON_SIZE_PX)
             .asImageBitmap()
     }.getOrElse {
-        Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).asImageBitmap()
+        createBitmap(1, 1).asImageBitmap()
     }
 
 private fun ApplicationInfo.isBundledSystemApp(): Boolean {
@@ -3700,7 +3680,7 @@ private fun createQrBitmap(value: String, size: Int): Bitmap {
             pixels[y * size + x] = if (matrix[x, y]) AndroidColor.BLACK else AndroidColor.WHITE
         }
     }
-    return Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).apply {
+    return createBitmap(size, size).apply {
         setPixels(pixels, 0, size, 0, 0, size, size)
     }
 }

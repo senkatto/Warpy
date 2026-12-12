@@ -29,9 +29,9 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
         android:hardwareAccelerated="true"
-        android:icon="@drawable/wapry_icon"
+        android:icon="@mipmap/warpy_launcher"
+        android:roundIcon="@mipmap/warpy_launcher"
         android:label="@string/app_name"
-        android:roundIcon="@drawable/wapry_icon"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
         <activity

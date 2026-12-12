@@ -1,6 +1,7 @@
 package com.warpy.app.data
 
 import android.net.Uri
+import androidx.core.net.toUri
 import com.warpy.app.model.Protocol
 import com.warpy.app.model.VpnProfile
 import org.json.JSONObject
@@ -72,7 +73,7 @@ object ProfileParser {
     }
 
     private fun parseVless(raw: String): VpnProfile {
-        val uri = Uri.parse(raw)
+        val uri = raw.toUri()
         val server = uri.host.orEmpty()
         val port = uri.port.takeIf { it > 0 } ?: 443
         val name = decode(uri.fragment).ifBlank { server }
@@ -158,7 +159,7 @@ object ProfileParser {
     }
 
     private fun parseTrojan(raw: String): VpnProfile {
-        val uri = Uri.parse(raw)
+        val uri = raw.toUri()
         val server = uri.host.orEmpty()
         val port = uri.port.takeIf { it > 0 } ?: 443
         val name = decode(uri.fragment).ifBlank { server }

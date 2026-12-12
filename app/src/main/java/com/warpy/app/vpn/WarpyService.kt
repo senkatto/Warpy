@@ -30,6 +30,7 @@ import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.edit
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -1349,12 +1350,12 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         val prefs = getSharedPreferences(SERVICE_PREFS, MODE_PRIVATE)
         val legacyConfig = prefs.getString(KEY_LAST_CONFIG, null)
         if (!prefs.contains(KEY_CONFIG_SAVED)) {
-            prefs.edit()
-                .putBoolean(KEY_CONFIG_SAVED, !legacyConfig.isNullOrBlank())
-                .remove(KEY_LAST_CONFIG)
-                .apply()
+            prefs.edit {
+                putBoolean(KEY_CONFIG_SAVED, !legacyConfig.isNullOrBlank())
+                remove(KEY_LAST_CONFIG)
+            }
         } else if (legacyConfig != null) {
-            prefs.edit().remove(KEY_LAST_CONFIG).apply()
+            prefs.edit { remove(KEY_LAST_CONFIG) }
         }
     }
 
@@ -1820,7 +1821,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             .toList()
             .takeLast(MAX_STATUS_EVENTS)
             .joinToString("\n")
-        prefs.edit().putString(KEY_STATUS_EVENTS, events).apply()
+        prefs.edit { putString(KEY_STATUS_EVENTS, events) }
     }
 
     private fun updateForegroundMessage(message: String) {

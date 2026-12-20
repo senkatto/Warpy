@@ -744,6 +744,21 @@ pub(super) fn single(profile: &Value, settings: &Value) -> Result<Value, String>
     }
     Ok(value)
 }
+pub(super) fn backup_index(profiles: &[Value], active: usize) -> Option<usize> {
+    let target = profiles.get(active)?;
+    if text(target, "protocol") != "vless" || text(target, "host").is_empty() {
+        return None;
+    }
+    let mut candidates = profiles.iter().enumerate().filter(|(_, p)| {
+        text(p, "protocol") == "hysteria2"
+            && text(p, "host").eq_ignore_ascii_case(text(target, "host"))
+            && text(p, "group") == text(target, "group")
+            && text(p, "subscriptionId") == text(target, "subscriptionId")
+    });
+    let (index, candidate) = candidates.next()?;
+    (candidates.next().is_none() && normalize(candidate).is_ok()).then_some(index)
+}
+
 pub(super) fn runtime(
     profiles: &[Value],
     active: usize,
@@ -754,6 +769,12 @@ pub(super) fn runtime(
         .get(active)
         .ok_or("Active VPN profile is out of range")?;
     if !auto {
+        if let Some(backup) = backup_index(profiles, active) {
+            let pair = [target.clone(), profiles[backup].clone()];
+            if let Ok(config) = selectable(&pair, 0, settings) {
+                return Ok((config, vec![active, backup]));
+            }
+        }
         return Ok((
             selectable(std::slice::from_ref(target), 0, settings)?,
             vec![active],
@@ -1018,6 +1039,29 @@ pub(super) fn share_link(p: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_pairs_only_one_same_provider_backup_with_the_selected_vless() {
+        let vless = json!({"protocol":"vless","host":"vpn.example","port":443,"uuid":"test"});
+        let hy = json!({"protocol":"hysteria2","host":"VPN.example","port":2443,"uuid":"secret"});
+        let mut profiles = vec![hy.clone(), vless, hy.clone()];
+        profiles[2]["subscriptionId"] = "other".into();
+        let (config, indexes) = runtime(&profiles, 1, &json!({}), false).unwrap();
+        assert_eq!(indexes, vec![1, 0]);
+        assert_eq!(config["outbounds"][0]["default"], "profile-1");
+        assert_eq!(config["outbounds"][1]["type"], "vless");
+        assert_eq!(config["outbounds"][2]["type"], "hysteria2");
+        let (_, control) = crate::vpn_selector::prepare_config(&config.to_string()).unwrap();
+        let control = control.unwrap();
+        assert_eq!(control.alternate(), Some("profile-2"));
+        assert!(!control.on_backup());
+        assert_eq!(runtime(&profiles, 0, &json!({}), false).unwrap().1, vec![0]);
+        profiles[2] = hy;
+        assert_eq!(backup_index(&profiles, 1), None);
+        profiles[2]["group"] = "different".into();
+        profiles[0]["host"] = "unrelated".into();
+        assert_eq!(backup_index(&profiles, 1), None);
+    }
 
     #[test]
     fn imported_packet_encoding_is_safe_for_the_embedded_core() {

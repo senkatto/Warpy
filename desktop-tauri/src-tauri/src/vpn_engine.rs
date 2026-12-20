@@ -348,6 +348,9 @@ impl VpnEngine {
             return Err("SELECTOR_UNKNOWN_OUTBOUND".to_string());
         }
         let result = control.select_verified(outbound);
+        if result.is_ok() {
+            control.disable_failover();
+        }
         drop(control_guard);
         match result {
             Ok(()) => {
@@ -363,6 +366,68 @@ impl VpnEngine {
                 }
                 Err(error.to_string())
             }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn confirm_outage_soon(&self) -> bool {
+        self.current_state() == EngineState::Connected
+            && self
+                .recovery
+                .lock()
+                .is_ok_and(|r| r.awaiting_confirmation())
+            && self.selector_control.lock().is_ok_and(|control| {
+                control
+                    .as_ref()
+                    .and_then(SelectorControl::alternate)
+                    .is_some()
+            })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn on_backup(&self) -> bool {
+        self.selector_control
+            .lock()
+            .ok()
+            .is_some_and(|control| control.as_ref().is_some_and(SelectorControl::on_backup))
+    }
+
+    // Called with lifecycle held. Leave desired_config on VLESS so a fresh core
+    // always starts with the user's preference, even after a crash on backup.
+    #[cfg(windows)]
+    fn try_alternate(&self, healthy: bool) -> Result<bool, String> {
+        let Some(mut control) = self.selector_control.lock().ok().and_then(|c| c.clone()) else {
+            return Ok(false);
+        };
+        let Some(target) = control.alternate().map(str::to_owned) else {
+            return Ok(false);
+        };
+        if healthy && !control.on_backup() {
+            return Ok(false);
+        }
+        self.ensure_start_not_cancelled()?;
+        let available = control.probe_alternate().is_ok();
+        if healthy
+            && !self
+                .recovery
+                .lock()
+                .map_err(|e| e.to_string())?
+                .primary_ready(available, std::time::Instant::now())
+        {
+            return Ok(false);
+        }
+        if !available {
+            return Ok(false);
+        }
+        self.ensure_start_not_cancelled()?;
+        match control.select_and_validate(&target, |_| self.verify_tunnel(true)) {
+            Ok(()) => {
+                self.set_selector_control(Some(control));
+                self.reset_recovery();
+                Ok(true)
+            }
+            Err(error) if error.rollback_failed() => Err(error.to_string()),
+            Err(_) => Ok(false),
         }
     }
 
@@ -458,8 +523,23 @@ impl VpnEngine {
 
         if state == EngineState::Connected {
             let healthy = self.verify_tunnel(true).is_ok();
-            if !self.recovery.lock().ok()?.record_health(healthy) {
+            let failed = self.recovery.lock().ok()?.record_health(healthy);
+            if !healthy && !failed {
                 return None;
+            }
+            match self.try_alternate(healthy) {
+                Ok(true) => {
+                    let protocol = if self.on_backup() {
+                        "Hysteria2"
+                    } else {
+                        "VLESS"
+                    };
+                    return Some(format!(
+                        "connectivity {trigger}: verified automatic switch to {protocol}"
+                    ));
+                }
+                Ok(false) if healthy => return None,
+                _ => {}
             }
         }
 
@@ -484,6 +564,15 @@ impl VpnEngine {
     ) -> Result<(), String> {
         self.stop_core()?;
         self.ensure_start_not_cancelled()?;
+        #[cfg(windows)]
+        if let Some(control) = self
+            .selector_control
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_mut()
+        {
+            control.reset_to_default();
+        }
 
         let mut runtime_config = serde_json::from_str::<serde_json::Value>(config)
             .map_err(|error| format!("Некорректная конфигурация: {error}"))?;
@@ -680,7 +769,12 @@ impl VpnEngine {
                         Err(error) => last_error = error,
                     }
                 }
-                Err(error) => last_error = error,
+                Err(error) => {
+                    last_error = error;
+                    if attempt == 1 && self.try_alternate(false)? {
+                        return Ok(());
+                    }
+                }
             }
             if attempt + 1 < attempts {
                 self.cancellable_start_delay(STARTUP_OUTBOUND_PROBE_RETRY_DELAY)?;

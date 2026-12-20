@@ -254,6 +254,9 @@ fn run_connectivity_monitor(
         if let Some(event) = engine.handle_connectivity_event(trigger.label()) {
             append_service_log(&event);
         }
+        if engine.confirm_outage_soon() {
+            schedule.recheck_soon(Instant::now());
+        }
     }
 }
 
@@ -298,6 +301,7 @@ fn handle_request(
             Ok(json!({
                 "status": engine.status(),
                 "desiredRunning": engine.desired_running(),
+                "onBackup": engine.on_backup(),
                 "network": network,
                 "competingVpn": competing_vpn,
             }))

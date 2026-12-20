@@ -396,7 +396,7 @@ impl Builder<'_> {
             89.
         };
         let y = 444. + (680. - 424. - info_height - 79.) / 2. - 15.;
-        let profile = self.ui.profile();
+        let profile = self.ui.profiles().get(self.ui.displayed_active());
         let name = if connecting {
             self.ui.t("establishingTunnel")
         } else {
@@ -871,6 +871,7 @@ impl Builder<'_> {
     fn profiles(&mut self) {
         self.dim("overlay-profiles");
         let groups = profile_groups(self.ui);
+        let displayed = self.ui.displayed_active();
         let mut rows = Vec::new();
         if let Some(group) = &self.ui.group {
             for (i, p) in self.ui.profiles().iter().enumerate() {
@@ -882,7 +883,7 @@ impl Builder<'_> {
                             (format!("share-profile:{i}"), SHARE),
                             (format!("delete-profile:{i}"), DELETE),
                         ],
-                        self.ui.active() == i,
+                        displayed == i,
                         self.ui.profile_display(p).0,
                         self.ui.profile_display(p).1,
                     ));
@@ -909,7 +910,7 @@ impl Builder<'_> {
                     format!("open-group:{name}"),
                     None,
                     actions,
-                    indexes.contains(&self.ui.active()),
+                    indexes.contains(&displayed),
                     name.clone(),
                     String::new(),
                 ));
@@ -924,7 +925,7 @@ impl Builder<'_> {
                             (format!("share-profile:{i}"), SHARE),
                             (format!("delete-profile:{i}"), DELETE),
                         ],
-                        self.ui.active() == i,
+                        displayed == i,
                         name,
                         country,
                     ));

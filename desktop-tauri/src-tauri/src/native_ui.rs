@@ -384,7 +384,17 @@ mod tests {
             serde_json::from_str(&read_protected_settings(&path).unwrap()).unwrap();
         let mut ui = model::Ui::new();
         ui.load_settings(settings).unwrap();
-        let mut config = config::runtime(ui.profiles(), ui.active(), &ui.settings, false)
+        let pair_name = std::env::var("WARPY_TEST_PAIR").ok();
+        let active = pair_name.as_ref().map_or_else(
+            || ui.active(),
+            |name| {
+                ui.profiles()
+                    .iter()
+                    .position(|p| p["name"] == name.as_str())
+                    .expect("test profile")
+            },
+        );
+        let mut config = config::runtime(ui.profiles(), active, &ui.settings, false)
             .unwrap()
             .0;
         config["inbounds"] = json!([]);
@@ -393,7 +403,7 @@ mod tests {
         config["route"]["auto_detect_interface"] = json!(false);
         let probe = crate::vpn_probe::configure_tunnel_probe(&mut config).unwrap();
         let (config, control) = crate::vpn_selector::prepare_config(&config.to_string()).unwrap();
-        let control = control.unwrap();
+        let mut control = control.unwrap();
         let path =
             std::env::temp_dir().join(format!("warpy-isolated-health-{}.json", std::process::id()));
         struct ProbeCore {
@@ -426,6 +436,17 @@ mod tests {
             .unwrap(),
         );
         control.wait_until_ready(Duration::from_secs(5)).unwrap();
+        if pair_name.is_some() {
+            for backup in [true, false] {
+                let target = control.alternate().expect("paired outbound").to_owned();
+                control.probe_alternate().expect("independent probe");
+                control
+                    .select_and_validate(&target, |_| crate::vpn_probe::verify_tunnel_once(&probe))
+                    .expect("switched tunnel");
+                assert_eq!(control.on_backup(), backup);
+                eprintln!("Verified paired outbound; on_backup={backup}");
+            }
+        }
         for cycle in 1..=6 {
             crate::vpn_probe::verify_tunnel_once(&probe).unwrap();
             let latency = control.probe_outbound(control.selected()).unwrap();

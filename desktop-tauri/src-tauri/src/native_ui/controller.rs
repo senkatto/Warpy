@@ -836,7 +836,7 @@ impl Controller {
         }
         self.tray_dirty = false;
         let profiles=self.ui.profiles().iter().map(|p|{let(name,country)=self.ui.profile_display(p);json!({"name":name,"countryCode":if country.is_empty(){None}else{Some(country)},"group":if text(p,"group").is_empty(){None}else{Some(text(p,"group"))}})}).collect::<Vec<_>>();
-        let snapshot = json!({"status":if self.ui.command.as_deref()==Some("stop"){"connecting"}else{&self.ui.status},"language":text(&self.ui.settings,"lang"),"active":self.ui.active(),"profiles":profiles});
+        let snapshot = json!({"status":if self.ui.command.as_deref()==Some("stop"){"connecting"}else{&self.ui.status},"language":text(&self.ui.settings,"lang"),"active":self.ui.displayed_active(),"profiles":profiles});
         let signature = snapshot.to_string();
         if signature != self.tray_signature {
             self.tray_signature = signature;
@@ -1109,6 +1109,9 @@ impl Controller {
         }
         self.ui.hide(Overlay::Profiles);
         if index == self.ui.active() {
+            if self.ui.on_backup && self.ui.connected() {
+                self.stop(true);
+            }
             return;
         }
         let mut next = self.ui.settings.clone();
@@ -1259,8 +1262,13 @@ impl Controller {
             .find(|p| config::profile_key(p) == text(&self.ui.settings, "preferredProfileKey"))
             .and_then(|p| imports::find_profile(&next_profiles, p, &id))
             .unwrap_or(first);
+        let backup_key = |profiles: &[Value], index| {
+            config::backup_index(profiles, index).map(|i| config::profile_key(&profiles[i]))
+        };
         let restart = self.ui.profile().map(config::profile_key)
-            != next_profiles.get(active).map(config::profile_key);
+            != next_profiles.get(active).map(config::profile_key)
+            || backup_key(self.ui.profiles(), self.ui.active())
+                != backup_key(&next_profiles, active);
         let mut next = self.ui.settings.clone();
         next["profiles"] = json!(next_profiles);
         next["active"] = active.into();
@@ -1371,7 +1379,9 @@ impl Controller {
             })
             .unwrap_or(0);
         let mut next = self.ui.settings.clone();
-        let restart = indexes.contains(&self.ui.active());
+        let restart = indexes.contains(&self.ui.active())
+            || config::backup_index(self.ui.profiles(), self.ui.active())
+                .is_some_and(|backup| indexes.contains(&backup));
         next["profiles"] = json!(remaining);
         next["active"] = active.into();
         next["preferredProfileKey"] = remaining

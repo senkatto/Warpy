@@ -58,6 +58,7 @@ pub(super) struct Ui {
     pub select: Option<(String, [f32; 4])>,
     pub tooltip: String,
     pub status: String,
+    pub on_backup: bool,
     pub command: Option<String>,
     pub error: String,
     pub command_error: String,
@@ -105,6 +106,7 @@ impl Ui {
             select: None,
             tooltip: String::new(),
             status: "stopped".into(),
+            on_backup: false,
             command: None,
             error: String::new(),
             command_error: String::new(),
@@ -188,6 +190,13 @@ impl Ui {
     }
     pub fn active(&self) -> usize {
         self.settings["active"].as_u64().unwrap_or(0) as usize
+    }
+    pub fn displayed_active(&self) -> usize {
+        if self.on_backup && self.connected() {
+            config::backup_index(self.profiles(), self.active()).unwrap_or(self.active())
+        } else {
+            self.active()
+        }
     }
     pub fn profile(&self) -> Option<&Value> {
         self.profiles().get(self.active())
@@ -393,6 +402,7 @@ impl Ui {
         Ok(())
     }
     pub fn service_snapshot(&mut self, snapshot: &Value, now: f64, unix: u64) {
+        self.on_backup = snapshot["onBackup"] == true;
         let status = text(snapshot, "status");
         let next = if status.starts_with("Connected") {
             "connected"

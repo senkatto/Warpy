@@ -18,6 +18,7 @@ const CONTROLLER_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT_MS: u64 = 4_000;
 const PROBE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_URL: &str = "https%3A%2F%2Fspeed.cloudflare.com%2F__down%3Fbytes%3D1024";
+const SECONDARY_PROBE_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
@@ -27,6 +28,7 @@ pub(crate) struct SelectorControl {
     selector: String,
     outbounds: BTreeSet<String>,
     selected: String,
+    pair: Option<(String, String)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,6 +55,27 @@ impl fmt::Display for SelectorSwitchError {
 }
 
 impl SelectorControl {
+    pub(crate) fn on_backup(&self) -> bool {
+        self.pair
+            .as_ref()
+            .is_some_and(|(_, backup)| &self.selected == backup)
+    }
+
+    pub(crate) fn alternate(&self) -> Option<&str> {
+        let (primary, backup) = self.pair.as_ref()?;
+        Some(if self.on_backup() { primary } else { backup })
+    }
+
+    pub(crate) fn reset_to_default(&mut self) {
+        if let Some((primary, _)) = &self.pair {
+            self.selected.clone_from(primary);
+        }
+    }
+
+    pub(crate) fn disable_failover(&mut self) {
+        self.pair = None;
+    }
+
     pub(crate) fn outbounds(&self) -> Vec<String> {
         self.outbounds.iter().cloned().collect()
     }
@@ -88,6 +111,7 @@ impl SelectorControl {
         if !self.outbounds.remove(outbound) {
             return Err("SELECTOR_UNKNOWN_OUTBOUND".to_string());
         }
+        self.disable_failover();
         Ok(())
     }
 
@@ -95,7 +119,13 @@ impl SelectorControl {
         if !self.supports(outbound) && outbound != self.selector {
             return Err("SELECTOR_UNKNOWN_OUTBOUND".to_string());
         }
-        verify_outbound(self, outbound)
+        verify_outbound(self, outbound, PROBE_URL)
+    }
+
+    pub(crate) fn probe_alternate(&self) -> Result<u64, String> {
+        let outbound = self.alternate().ok_or("VPN backup is unavailable")?;
+        self.probe_outbound(outbound)
+            .or_else(|_| verify_outbound(self, outbound, SECONDARY_PROBE_URL))
     }
 
     pub(crate) fn select(&mut self, outbound: &str) -> Result<(), String> {
@@ -121,11 +151,20 @@ impl SelectorControl {
             SelectorSwitchError::Rejected(format!("Новый сервер не передает данные: {error}"))
         })?;
 
+        self.select_and_validate(outbound, |control| {
+            control.probe_outbound(&control.selector).map(|_| ())
+        })
+    }
+
+    pub(crate) fn select_and_validate(
+        &mut self,
+        outbound: &str,
+        validate: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<(), SelectorSwitchError> {
         let previous = self.selected().to_string();
         self.select(outbound)
             .map_err(SelectorSwitchError::Rejected)?;
-        let selector = self.selector.clone();
-        if let Err(error) = self.probe_outbound(&selector) {
+        if let Err(error) = validate(self) {
             let rollback = self.select(&previous);
             return Err(match rollback {
                 Ok(()) => SelectorSwitchError::RolledBack(format!(
@@ -217,6 +256,26 @@ pub(crate) fn remove_outbound(config: &str, outbound: &str) -> Result<String, St
     Ok(config.to_string())
 }
 
+fn protocol_pair(
+    config: &Value,
+    tags: &BTreeSet<String>,
+    primary: &str,
+) -> Option<(String, String)> {
+    if tags.len() != 2 {
+        return None;
+    }
+    let backup = tags.iter().find(|tag| tag.as_str() != primary)?;
+    let outbounds = config["outbounds"].as_array()?;
+    let first = outbounds.iter().find(|p| p["tag"] == primary)?;
+    let second = outbounds.iter().find(|p| p["tag"] == backup.as_str())?;
+    let host = first["server"].as_str()?;
+    (first["type"] == "vless"
+        && second["type"] == "hysteria2"
+        && !host.is_empty()
+        && host.eq_ignore_ascii_case(second["server"].as_str()?))
+    .then(|| (primary.to_owned(), backup.clone()))
+}
+
 pub(crate) fn prepare_config(config: &str) -> Result<(String, Option<SelectorControl>), String> {
     let mut config: Value = serde_json::from_str(config)
         .map_err(|error| format!("Некорректная конфигурация: {error}"))?;
@@ -258,6 +317,7 @@ pub(crate) fn prepare_config(config: &str) -> Result<(String, Option<SelectorCon
         .port();
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let secret = random_secret()?;
+    let pair = protocol_pair(&config, &outbounds, &selected);
 
     let root = config
         .as_object_mut()
@@ -278,6 +338,7 @@ pub(crate) fn prepare_config(config: &str) -> Result<(String, Option<SelectorCon
     Ok((
         config.to_string(),
         Some(SelectorControl {
+            pair,
             address,
             secret,
             selector: SELECTOR_TAG.to_string(),
@@ -309,9 +370,9 @@ fn send_selection(control: &SelectorControl, outbound: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn verify_outbound(control: &SelectorControl, outbound: &str) -> Result<u64, String> {
+fn verify_outbound(control: &SelectorControl, outbound: &str, url: &str) -> Result<u64, String> {
     let request = format!(
-        "GET /proxies/{outbound}/delay?url={PROBE_URL}&timeout={PROBE_TIMEOUT_MS} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        "GET /proxies/{outbound}/delay?url={url}&timeout={PROBE_TIMEOUT_MS} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         control.address, control.secret,
     );
     let response = send_request(control, &request, PROBE_RESPONSE_TIMEOUT)?;
@@ -464,6 +525,7 @@ mod tests {
                 .expect("write selector response");
         });
         let mut control = SelectorControl {
+            pair: None,
             address,
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -479,6 +541,7 @@ mod tests {
     #[test]
     fn rejects_unknown_outbound_without_contacting_controller() {
         let mut control = SelectorControl {
+            pair: None,
             address: "127.0.0.1:9".parse().unwrap(),
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -513,6 +576,7 @@ mod tests {
                 .expect("write delay response");
         });
         let mut control = SelectorControl {
+            pair: None,
             address,
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -560,6 +624,7 @@ mod tests {
             }
         });
         let mut control = SelectorControl {
+            pair: None,
             address,
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -610,6 +675,7 @@ mod tests {
             }
         });
         let mut control = SelectorControl {
+            pair: None,
             address,
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -705,6 +771,7 @@ mod tests {
     #[test]
     fn runtime_control_rejects_forgetting_selected_outbound() {
         let mut control = SelectorControl {
+            pair: None,
             address: "127.0.0.1:9".parse().unwrap(),
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),

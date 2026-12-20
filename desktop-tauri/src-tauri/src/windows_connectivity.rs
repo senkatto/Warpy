@@ -88,6 +88,10 @@ impl Default for ConnectivitySchedule {
 }
 
 impl ConnectivitySchedule {
+    pub(crate) fn recheck_soon(&mut self, now: Instant) {
+        self.health_due_at = now + Duration::from_secs(2);
+    }
+
     pub(crate) fn push(&mut self, event: ConnectivityEvent, now: Instant) {
         if event == ConnectivityEvent::Stop {
             return;
@@ -188,6 +192,17 @@ unsafe extern "system" fn network_change_callback(
 mod tests {
     use super::{ConnectivityEvent, ConnectivitySchedule};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn quick_confirmation_does_not_change_the_normal_health_interval() {
+        let now = Instant::now();
+        let mut schedule = ConnectivitySchedule::default();
+        schedule.recheck_soon(now);
+        assert!(schedule.take_due(now).is_none());
+        let second = now + Duration::from_secs(2);
+        assert!(schedule.take_due(second).is_some());
+        assert_eq!(schedule.wait_duration(second), super::HEALTH_CHECK_INTERVAL);
+    }
 
     #[test]
     fn coalesces_resume_unlock_and_network_changes() {

@@ -21,6 +21,7 @@ import com.warpy.app.model.SpeedTestState
 import com.warpy.app.model.VpnStatus
 import com.warpy.app.model.VpnProfile
 import com.warpy.app.vpn.SingBoxConfigBuilder
+import com.warpy.app.vpn.protocolPair
 import com.warpy.app.vpn.ProfileProbeService
 import com.warpy.app.vpn.ProfileProbeRequest
 import com.warpy.app.vpn.ProfileLatencyProbe
@@ -423,7 +424,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val uiConnectionActive = current.diagnostics.status == VpnStatus.Connected ||
             current.diagnostics.status == VpnStatus.Connecting
         val serviceShouldRun = com.warpy.app.vpn.WarpyService.shouldBeRunning(getApplication())
-        val runtimeAction = profileRemovalRuntimeAction(
+        val pair = current.settings.protocolPair()
+        val runtimeAction = if (pair != null && index <= maxOf(pair.primary, pair.backup) &&
+            (uiConnectionActive || serviceShouldRun)
+        ) ProfileRemovalRuntimeAction.Restart else profileRemovalRuntimeAction(
             removedIndex = index,
             remainingProfileCount = settings.profiles.size,
             runtimeProfileIndex = current.diagnostics.runtimeProfileIndex,

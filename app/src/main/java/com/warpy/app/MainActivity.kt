@@ -640,7 +640,7 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
             onRefreshProbes = { indices -> viewModel.refreshProfileProbes(indices) },
             onDismiss = { showProfiles = false },
             onSelect = onSelect@{ index ->
-                if (index == displayedProfileIndex) {
+                if (index == displayedProfileIndex && index == state.settings.activeProfileIndex) {
                     showProfiles = false
                     return@onSelect
                 }

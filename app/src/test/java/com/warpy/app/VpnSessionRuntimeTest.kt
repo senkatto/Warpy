@@ -26,6 +26,33 @@ import kotlin.test.assertTrue
 
 class VpnSessionRuntimeTest {
     @Test
+    fun `backup never replaces preferred VLESS and stale failback cannot override manual choice`() = runBlocking {
+        val operations = FakeOperations(
+            networkAvailable = true,
+            validation = { SessionValidationResult(true, runtimeProfileTag = "profile_1") },
+        )
+        val runtime = newRuntime(this, operations)
+        try {
+            runtime.dispatch(VpnSessionEvent.StartRequested("profile_0"))
+            awaitProfile(runtime, "profile_1")
+            assertEquals("profile_0", runtime.snapshot().preferredProfileTag)
+            val restore = VpnSessionEvent.RecoveryRequested(
+                runtime.snapshot().generation,
+                RecoveryRequest("vless-restored", false, false, returnToPreferred = true),
+            )
+            runtime.dispatch(restore)
+            awaitProfile(runtime, "profile_0")
+            runtime.dispatch(VpnSessionEvent.SwitchRequested("profile_1"))
+            awaitProfile(runtime, "profile_1")
+            runtime.dispatch(restore)
+            assertEquals("profile_1", runtime.snapshot().preferredProfileTag)
+            assertEquals("profile_1", runtime.snapshot().runtimeProfileTag)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
     fun `immediate stop invalidates queued startup and late success`() = runBlocking {
         val operations = FakeOperations()
         val runtime = newRuntime(this, operations)

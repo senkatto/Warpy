@@ -13,6 +13,7 @@ internal data class SessionValidationResult(
     val succeeded: Boolean,
     val message: String? = null,
     val recoverable: Boolean = false,
+    val runtimeProfileTag: String? = null,
 )
 
 internal sealed interface OutboundSwitchResult {
@@ -199,7 +200,8 @@ internal class VpnSessionRuntime(
             if (!isCurrent(effect.generation)) return@launch
 
             if (result.succeeded) {
-                val runtimeProfileTag = snapshot().preferredProfileTag
+                val runtimeProfileTag = result.runtimeProfileTag ?: snapshot().runtimeProfileTag
+                    ?: snapshot().preferredProfileTag
                     ?: return@launch
                 controller.dispatch(
                     VpnSessionEvent.ValidationSucceeded(

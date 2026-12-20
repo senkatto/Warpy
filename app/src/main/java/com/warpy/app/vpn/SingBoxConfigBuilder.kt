@@ -22,14 +22,19 @@ object SingBoxConfigBuilder {
         localProxy: LocalProxyConfig? = null,
     ): String {
         val inbounds = JSONArray().put(tunInbound(settings, dynamicMtu))
-        localProxy?.let { inbounds.put(localHealthProxyInbound(it)) }
+        val pair = settings.protocolPair()
+        val probes = if (localProxy != null && pair != null) {
+            listOf(pair.primaryTag, pair.backupTag).associateWith(localProxy::forOutbound)
+        } else emptyMap()
+        localProxy?.let { inbounds.put(localHealthProxyInbound(it, probes.values)) }
 
         val outbounds = JSONArray()
         val outboundTags = JSONArray()
         val endpoints = JSONArray()
 
-        settings.profiles.getOrNull(settings.activeProfileIndex)?.let { prof ->
-            val tag = "profile_${settings.activeProfileIndex}"
+        for (index in listOfNotNull(settings.activeProfileIndex, pair?.backup)) {
+            val prof = settings.profiles.getOrNull(index) ?: continue
+            val tag = "profile_$index"
             if (prof.protocol == Protocol.WireGuard) {
                 endpoints.put(prof.toWireGuardEndpoint(tag))
             } else {
@@ -57,7 +62,7 @@ object SingBoxConfigBuilder {
             .put("inbounds", inbounds)
             .put("outbounds", outbounds)
             .apply { if (endpoints.length() > 0) put("endpoints", endpoints) }
-            .put("route", route(settings, filesDir, settings.profile, tunneledSites))
+            .put("route", route(settings, filesDir, settings.profile, tunneledSites, probes))
             .toString(2)
     }
 
@@ -158,18 +163,21 @@ object SingBoxConfigBuilder {
             }
         }
 
-    private fun localHealthProxyInbound(config: LocalProxyConfig): JSONObject = JSONObject()
+    private fun localHealthProxyInbound(
+        config: LocalProxyConfig,
+        probes: Collection<LocalProxyConfig>,
+    ): JSONObject = JSONObject()
         .put("type", "mixed")
         .put("tag", "health-proxy-in")
         .put("listen", "127.0.0.1")
         .put("listen_port", config.port)
         .put(
             "users",
-            JSONArray().put(
-                JSONObject()
-                    .put("username", config.username)
-                    .put("password", config.password),
-            ),
+            JSONArray().apply {
+                for (user in listOf(config) + probes) {
+                    put(JSONObject().put("username", user.username).put("password", user.password))
+                }
+            },
         )
 
     private fun dns(settings: AppSettings, tunneledSites: JSONArray): JSONObject {
@@ -236,8 +244,19 @@ object SingBoxConfigBuilder {
         filesDir: String,
         activeProfile: VpnProfile?,
         tunneledSites: JSONArray,
+        probes: Map<String, LocalProxyConfig>,
     ): JSONObject {
         val rules = JSONArray()
+        // Check a specific transport without moving any app traffic off the live selector.
+        for ((tag, user) in probes) {
+            rules.put(
+                JSONObject()
+                    .put("inbound", JSONArray().put("health-proxy-in"))
+                    .put("auth_user", JSONArray().put(user.username))
+                    .put("outbound", tag),
+            )
+        }
+        rules
             .put(
                 JSONObject()
                     .put("inbound", JSONArray().put("health-proxy-in"))

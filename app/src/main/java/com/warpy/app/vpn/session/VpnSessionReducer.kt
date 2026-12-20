@@ -28,6 +28,7 @@ internal data class RecoveryRequest(
     val probeBeforeRefresh: Boolean,
     val resetConnectionsOnSuccess: Boolean,
     val stopOnExhaustion: Boolean = false,
+    val returnToPreferred: Boolean = false,
 )
 
 internal sealed interface VpnSessionEvent {
@@ -193,6 +194,9 @@ internal class VpnSessionReducer(
             )
         }
         is VpnSessionEvent.RecoveryRequested -> current(snapshot, event.generation) {
+            if (event.request.returnToPreferred &&
+                (snapshot.state != VpnState.Connected || snapshot.runtimeProfileTag == snapshot.preferredProfileTag)
+            ) return@current VpnSessionReduction(snapshot)
             if (!snapshot.shouldRun || snapshot.runtimeProfileTag == null) {
                 return@current VpnSessionReduction(snapshot)
             }

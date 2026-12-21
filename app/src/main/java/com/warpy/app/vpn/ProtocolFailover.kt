@@ -17,11 +17,15 @@ internal data class ProtocolPair(val primary: Int, val backup: Int) {
 internal fun AppSettings.protocolPair(): ProtocolPair? {
     val selected = profile ?: return null
     if (!stabilityModeEnabled || selected.protocol != Protocol.Vless || selected.server.isBlank()) return null
-    val backup = profiles.indices.singleOrNull { index ->
+    val candidates = profiles.indices.filter { index ->
         val candidate = profiles[index]
         candidate.protocol == Protocol.Hysteria2 && candidate.group == selected.group &&
             candidate.server.equals(selected.server, ignoreCase = true)
-    } ?: return null
+    }
+    // An optional Gecko profile must not displace the existing Salamander backup.
+    val backup = candidates.singleOrNull() ?: candidates.singleOrNull { index ->
+        profiles[index].hysteria2ObfsType != "gecko"
+    }?.takeIf { profiles[it].hysteria2ObfsType == "salamander" } ?: return null
     if (profiles[backup].password.isBlank() || profiles[backup].port !in 1..65535) return null
     return ProtocolPair(activeProfileIndex, backup)
 }

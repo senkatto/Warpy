@@ -21,6 +21,17 @@ class ProtocolFailoverTest {
     private val settings = AppSettings(profiles = listOf(hy, vless), activeProfileIndex = 1)
 
     @Test
+    fun `Gecko preserves the Salamander backup in either import order`() {
+        val regular = hy.copy(hysteria2ObfsType = "salamander", hysteria2ObfsPassword = "secret")
+        val gecko = regular.copy(port = 2445, hysteria2ObfsType = "gecko")
+        assertEquals(ProtocolPair(1, 0), settings.copy(profiles = listOf(regular, vless, gecko)).protocolPair())
+        assertEquals(ProtocolPair(1, 2), settings.copy(profiles = listOf(gecko, vless, regular)).protocolPair())
+        assertNull(settings.copy(profiles = listOf(gecko, vless, gecko)).protocolPair())
+        val config = JSONObject(SingBoxConfigBuilder.build(AppSettings(profiles = listOf(gecko))))
+        assertEquals("gecko", config.getJSONArray("outbounds").getJSONObject(0).getJSONObject("obfs").getString("type"))
+    }
+
+    @Test
     fun `only pair one same server and group with preferred VLESS`() {
         assertEquals(ProtocolPair(1, 0), settings.protocolPair())
         assertNull(settings.copy(stabilityModeEnabled = false).protocolPair())

@@ -32,7 +32,7 @@ val productionSigningConfigured = releaseStoreFile != null &&
     releaseKeyPassword != null &&
     file(releaseStoreFile).exists()
 
-val hiddifyCoreAarSha256 = "85033049DBED46BB5528A4A258BABA861FCDB51CD4724427A82DDF7922D9ED0C"
+val hiddifyCoreAarSha256 = "4F678CBD56BD859501F3464D8AAED3D09C2A79372031A0A98BD0B6DABBEF53B1"
 val hiddifyCoreAar = layout.projectDirectory.file("libs/hiddify-core.aar").asFile
 
 fun File.sha256(): String {

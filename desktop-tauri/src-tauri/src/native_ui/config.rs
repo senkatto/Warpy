@@ -749,14 +749,26 @@ pub(super) fn backup_index(profiles: &[Value], active: usize) -> Option<usize> {
     if text(target, "protocol") != "vless" || text(target, "host").is_empty() {
         return None;
     }
-    let mut candidates = profiles.iter().enumerate().filter(|(_, p)| {
+    let candidates = profiles.iter().enumerate().filter(|(_, p)| {
         text(p, "protocol") == "hysteria2"
             && text(p, "host").eq_ignore_ascii_case(text(target, "host"))
             && text(p, "group") == text(target, "group")
             && text(p, "subscriptionId") == text(target, "subscriptionId")
     });
-    let (index, candidate) = candidates.next()?;
-    (candidates.next().is_none() && normalize(candidate).is_ok()).then_some(index)
+    let mut all = candidates.clone();
+    let first = all.next()?;
+    let (index, candidate) = if all.next().is_none() {
+        first
+    } else {
+        // Adding a Gecko profile must not displace the existing Salamander backup.
+        let mut regular = candidates.filter(|(_, p)| text(p, "obfsType") != "gecko");
+        let only = regular.next()?;
+        if regular.next().is_some() || text(only.1, "obfsType") != "salamander" {
+            return None;
+        }
+        only
+    };
+    normalize(candidate).is_ok().then_some(index)
 }
 
 pub(super) fn runtime(
@@ -1039,6 +1051,22 @@ pub(super) fn share_link(p: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gecko_preserves_salamander_backup_in_either_import_order() {
+        let vless = parse_link("vless://test@vpn.example:443#main").unwrap();
+        let hy = parse_link("hysteria2://pass@vpn.example:2443?obfs=salamander&obfs-password=test")
+            .unwrap();
+        let gecko =
+            parse_link("hysteria2://pass@vpn.example:2445?obfs=gecko&obfs-password=test").unwrap();
+        assert_eq!(outbound(&gecko, "test").unwrap()["obfs"]["type"], "gecko");
+        let mut profiles = [hy, vless, gecko];
+        assert_eq!(backup_index(&profiles, 1), Some(0));
+        profiles.swap(0, 2);
+        assert_eq!(backup_index(&profiles, 1), Some(2));
+        profiles[2] = profiles[0].clone();
+        assert_eq!(backup_index(&profiles, 1), None);
+    }
 
     #[test]
     fn runtime_pairs_only_one_same_provider_backup_with_the_selected_vless() {

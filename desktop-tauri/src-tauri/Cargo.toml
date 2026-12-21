@@ -1,6 +1,6 @@
 [package]
 name = "warpy-desktop"
-version = "1.0.13"
+version = "1.0.14"
 description = "Warpy VPN Client"
 authors = ["senkatto"]
 edition = "2021"

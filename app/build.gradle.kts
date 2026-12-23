@@ -136,8 +136,8 @@ android {
         applicationId = "com.warpy.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
-        versionName = "1.0.14"
+        versionCode = 32
+        versionName = "1.0.15"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += "arm64-v8a"

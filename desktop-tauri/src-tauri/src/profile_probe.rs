@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use crate::vpn_engine::{assign_kill_on_close_job, EphemeralFile, WindowsJob};
 use crate::vpn_selector::prepare_config;
 use serde::Serialize;
 use serde_json::Value;
@@ -7,7 +8,7 @@ use std::{
     fs,
     os::windows::process::CommandExt,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -21,6 +22,26 @@ const MAX_CONCURRENT_PROBES: usize = 4;
 pub(crate) struct ProfileProbeResult {
     index: usize,
     delay_ms: Option<u64>,
+}
+
+fn spawn_probe(command: &mut Command) -> Result<(Child, WindowsJob), String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|error| format!("Не удалось запустить проверку профилей: {error}"))?;
+
+    // The updater can close Warpy while the probe still holds sing-box.exe open.
+    match assign_kill_on_close_job(&child) {
+        Ok(job) => Ok((child, job)),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn run(core: &Path, config: &str) -> Result<Vec<ProfileProbeResult>, String> {
@@ -40,23 +61,11 @@ pub(crate) fn run(core: &Path, config: &str) -> Result<Vec<ProfileProbeResult>, 
     fs::write(&config_path, prepared)
         .map_err(|error| format!("Не удалось подготовить проверку профилей: {error}"))?;
 
-    let mut child = Command::new(core)
-        .arg("run")
-        .arg("-c")
-        .arg(&config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|error| format!("Не удалось запустить проверку профилей: {error}"))?;
-
-    if let Err(error) = control.wait_until_ready(Duration::from_secs(5)) {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_file(config_path);
-        return Err(error);
-    }
+    let config_file = EphemeralFile(config_path);
+    let (mut child, _job) =
+        spawn_probe(Command::new(core).args(["run", "-c"]).arg(&config_file.0))?;
+    control.wait_until_ready(Duration::from_secs(5))?;
+    drop(config_file);
     let mut pending = tags
         .into_iter()
         .filter_map(|tag| {
@@ -89,7 +98,6 @@ pub(crate) fn run(core: &Path, config: &str) -> Result<Vec<ProfileProbeResult>, 
     });
     let _ = child.kill();
     let _ = child.wait();
-    let _ = fs::remove_file(config_path);
 
     let mut values = Arc::try_unwrap(results)
         .map_err(|_| "Не удалось завершить проверку профилей".to_string())?
@@ -97,4 +105,16 @@ pub(crate) fn run(core: &Path, config: &str) -> Result<Vec<ProfileProbeResult>, 
         .map_err(|_| "Не удалось получить результаты проверки".to_string())?;
     values.sort_by_key(|item| item.index);
     Ok(values)
+}
+
+#[test]
+fn closing_probe_job_stops_pending_check() {
+    let (mut child, job) =
+        spawn_probe(Command::new(r"C:\Windows\System32\ping.exe").args(["-n", "10", "127.0.0.1"]))
+            .unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    let started = std::time::Instant::now();
+    drop(job);
+    child.wait().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

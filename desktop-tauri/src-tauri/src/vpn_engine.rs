@@ -1070,7 +1070,7 @@ struct ManagedCore {
     _job: WindowsJob,
 }
 
-struct EphemeralFile(PathBuf);
+pub(crate) struct EphemeralFile(pub(crate) PathBuf);
 
 impl Drop for EphemeralFile {
     fn drop(&mut self) {
@@ -1079,7 +1079,7 @@ impl Drop for EphemeralFile {
 }
 
 #[cfg(windows)]
-struct WindowsJob(isize);
+pub(crate) struct WindowsJob(isize);
 
 #[cfg(windows)]
 unsafe impl Send for WindowsJob {}
@@ -1095,7 +1095,7 @@ impl Drop for WindowsJob {
 }
 
 #[cfg(windows)]
-fn assign_kill_on_close_job(child: &Child) -> Result<WindowsJob, String> {
+pub(crate) fn assign_kill_on_close_job(child: &Child) -> Result<WindowsJob, String> {
     use std::mem::{size_of, zeroed};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::CloseHandle;

@@ -376,12 +376,6 @@ impl VpnEngine {
                 .recovery
                 .lock()
                 .is_ok_and(|r| r.awaiting_confirmation())
-            && self.selector_control.lock().is_ok_and(|control| {
-                control
-                    .as_ref()
-                    .and_then(SelectorControl::alternate)
-                    .is_some()
-            })
     }
 
     #[cfg(windows)]
@@ -1558,6 +1552,24 @@ mod log_tests {
         is_tunnel_interface, is_virtual_interface, last_log_message, set_default_interface,
         EngineState,
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn standalone_outage_is_rechecked_and_cancellation_blocks_later_recovery() {
+        let engine = super::VpnEngine::new();
+        engine.set_desired_config(Some("{}".into()));
+        engine.set_state(EngineState::Connected);
+        assert!(!engine.confirm_outage_soon());
+        assert!(!engine.recovery.lock().unwrap().record_health(false));
+        assert!(engine.confirm_outage_soon());
+        assert!(engine.desired_running());
+
+        engine.cancel_start();
+        assert!(!engine.desired_running());
+        assert!(!engine.confirm_outage_soon());
+        assert_eq!(engine.handle_connectivity_event("network-change"), None);
+        assert_eq!(engine.current_state(), EngineState::Stopping);
+    }
 
     #[cfg(windows)]
     #[test]

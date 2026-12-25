@@ -404,9 +404,11 @@ impl Ui {
     pub fn service_snapshot(&mut self, snapshot: &Value, now: f64, unix: u64) {
         self.on_backup = snapshot["onBackup"] == true;
         let status = text(snapshot, "status");
+        // After a failed recovery cycle the service still retries the saved config.
+        let retry_pending = status == "Error" && snapshot["desiredRunning"] == true;
         let next = if status.starts_with("Connected") {
             "connected"
-        } else if matches!(status, "Starting" | "Validating" | "Recovering") {
+        } else if retry_pending || matches!(status, "Starting" | "Validating" | "Recovering") {
             "connecting"
         } else if status == "Stopped" && snapshot["desiredRunning"] != true {
             "stopped"

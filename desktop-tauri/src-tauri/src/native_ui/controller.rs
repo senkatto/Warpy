@@ -59,6 +59,7 @@ enum Purpose {
 enum AfterSave {
     Settings(bool),
     Profiles(bool),
+    StartAfterProfiles,
     Import(usize, bool),
     Duplicate(bool),
     None,
@@ -518,7 +519,21 @@ impl Controller {
                     Ok(_) => {
                         let previous = self.ui.settings.clone();
                         self.ui.settings = next;
-                        self.ui.load_fields();
+                        if !self.ui.open(Overlay::Settings)
+                            || matches!(after, AfterSave::Settings(_))
+                        {
+                            self.ui.load_fields();
+                        }
+                        if previous["profiles"] != self.ui.settings["profiles"]
+                            && self.ui.confirming.as_deref().is_some_and(|action| {
+                                action.starts_with("delete-profile:")
+                                    || action.starts_with("delete-group:")
+                                    || action.starts_with("connect-import:")
+                            })
+                        {
+                            self.ui.confirming = None;
+                            self.ui.hide(Overlay::Confirm);
+                        }
                         self.after_save(previous, after);
                     }
                     Err(error) => {
@@ -610,11 +625,12 @@ impl Controller {
             } => {
                 self.ui.busy.remove(&format!("subscription:{id}"));
                 if automatic
-                    && !self.ui.settings["subscriptions"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|s| text(s, "id") == id)
+                    && (!self.can_auto_refresh()
+                        || !self.ui.settings["subscriptions"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|s| text(s, "id") == id && text(s, "url") == url))
                 {
                     return;
                 }
@@ -781,11 +797,7 @@ impl Controller {
         }
         if now >= self.next_subscription {
             self.next_subscription = now + 5. * 60. * 1000.;
-            if !self.preview
-                && self.ui.status == "stopped"
-                && self.ui.command.is_none()
-                && !self.ui.busy.contains("save")
-                && !self.ui.busy.contains("import")
+            if self.can_auto_refresh()
                 && !self
                     .pending
                     .values()
@@ -955,6 +967,18 @@ impl Controller {
             || matches!(self.ui.status.as_str(), "connected" | "connecting")
         {
             self.stop(false);
+        } else if let Some(Purpose::Save(_, after)) = self.pending.values_mut().find(|purpose| {
+            matches!(
+                purpose,
+                Purpose::Save(_, AfterSave::Profiles(_) | AfterSave::StartAfterProfiles)
+            )
+        }) {
+            // A refresh is committing a new profile list. Start with the saved list.
+            *after = if matches!(after, AfterSave::StartAfterProfiles) {
+                AfterSave::Profiles(false)
+            } else {
+                AfterSave::StartAfterProfiles
+            };
         } else {
             self.start();
         }
@@ -1074,6 +1098,11 @@ impl Controller {
                     && (self.ui.connected() || self.ui.connecting())
                 {
                     self.stop(!self.ui.profiles().is_empty());
+                }
+            }
+            AfterSave::StartAfterProfiles => {
+                if self.ui.command.is_none() && !self.ui.connected() && !self.ui.connecting() {
+                    self.start();
                 }
             }
             AfterSave::Import(index, running) => {
@@ -1204,6 +1233,15 @@ impl Controller {
             next["preferredProfileKey"] = key.into();
         }
         self.save(next, AfterSave::Import(index, running));
+    }
+    fn can_auto_refresh(&self) -> bool {
+        !self.preview
+            && self.ui.status == "stopped"
+            && self.ui.command.is_none()
+            && !self.ui.busy.contains("save")
+            && !self.ui.busy.contains("import")
+            && !self.ui.open(Overlay::Confirm)
+            && !self.ui.open(Overlay::Settings)
     }
     fn refresh_subscription(&mut self, subscription: Value, automatic: bool) {
         let id = text(&subscription, "id").to_string();
@@ -2118,6 +2156,40 @@ mod tests {
         assert!(c.ui.command.is_none());
     }
     #[test]
+    fn power_cancels_pending_recovery_after_the_retry_budget_is_exhausted() {
+        let mut c = controller();
+        c.apply_snapshot(&json!({"status":"Error","desiredRunning":true}), false);
+        assert!(c.ui.connecting());
+        c.toggle();
+        assert_eq!(c.ui.command.as_deref(), Some("stop"));
+        complete(&mut c, "cancel_vpn_start", Ok(Value::Null));
+        complete(&mut c, "stop_vpn", Ok(Value::Null));
+        complete(
+            &mut c,
+            "get_vpn_runtime_snapshot",
+            Ok(json!({"status":"Stopped","desiredRunning":false})),
+        );
+        assert_eq!(c.ui.status, "stopped");
+        assert!(!requests(&c).iter().any(|(_, name, _)| name == "start_vpn"));
+    }
+    #[test]
+    fn deleting_last_profile_cancels_pending_recovery() {
+        let mut c = controller();
+        c.apply_snapshot(&json!({"status":"Error","desiredRunning":true}), false);
+        c.delete_profiles(&[0], None);
+        complete(&mut c, "save_settings", Ok(Value::Null));
+        assert!(c.ui.profiles().is_empty());
+        assert_eq!(c.ui.command.as_deref(), Some("stop"));
+        complete(&mut c, "cancel_vpn_start", Ok(Value::Null));
+        complete(&mut c, "stop_vpn", Ok(Value::Null));
+        complete(
+            &mut c,
+            "get_vpn_runtime_snapshot",
+            Ok(json!({"status":"Stopped","desiredRunning":false})),
+        );
+        assert!(!requests(&c).iter().any(|(_, name, _)| name == "start_vpn"));
+    }
+    #[test]
     fn pressing_power_retries_a_failed_connection_without_stopping_first() {
         let mut c = controller();
         c.start();
@@ -2179,6 +2251,67 @@ mod tests {
         assert!(!requests(&c).iter().any(|(_, name, _)| name == "stop_vpn"));
         c.action("btn-confirm-cancel");
         assert!(c.ui.connected());
+    }
+    #[test]
+    fn background_save_preserves_the_open_settings_draft() {
+        let mut c = controller();
+        let mut next = c.ui.settings.clone();
+        next["subscriptions"] = json!([{"id":"test","lastCheckedAt":123}]);
+        c.save(next, AfterSave::None);
+        c.ui.show(Overlay::Settings);
+        c.ui.fields.get_mut("s-mtu").unwrap().value = "1280".into();
+        complete(&mut c, "save_settings", Ok(Value::Null));
+        assert!(c.ui.dirty_settings());
+        assert_eq!(c.ui.draft()["mtu"], 1280);
+        assert_eq!(c.ui.draft()["subscriptions"][0]["lastCheckedAt"], 123);
+    }
+    #[test]
+    fn changing_the_profile_list_invalidates_pending_profile_confirmations() {
+        for action in ["delete-profile:0", "delete-group:TEST", "connect-import:0"] {
+            let mut c = controller();
+            let mut next = c.ui.settings.clone();
+            next["profiles"][0]["host"] = "192.0.2.2".into();
+            c.save(next, AfterSave::Profiles(false));
+            c.confirm(action, "Confirm".into());
+            complete(&mut c, "save_settings", Ok(Value::Null));
+            assert!(!c.ui.open(Overlay::Confirm));
+            c.confirm_action();
+            assert!(!c.ui.busy.contains("save"));
+            assert!(c.ui.command.is_none());
+            assert_eq!(c.ui.profiles()[0]["host"], "192.0.2.2");
+        }
+    }
+    #[test]
+    fn power_during_profile_save_waits_for_the_committed_profile() {
+        let mut c = controller();
+        let mut next = c.ui.settings.clone();
+        next["profiles"][0]["host"] = "192.0.2.2".into();
+        c.save(next, AfterSave::Profiles(true));
+        c.toggle();
+        assert!(c.ui.command.is_none());
+        complete(&mut c, "save_settings", Ok(Value::Null));
+        assert!(c.ui.connecting());
+        assert!(requests(&c).iter().any(|(_, name, data)| {
+            name == "start_vpn" && text(data, "config").contains("192.0.2.2")
+        }));
+    }
+    #[test]
+    fn late_automatic_refresh_cannot_change_a_new_connection() {
+        let mut c = controller();
+        let sub = json!({"id":"test", "url":"https://example.org/sub", "name":"TEST"});
+        c.ui.settings["subscriptions"] = json!([sub]);
+        c.refresh_subscription(sub, true);
+        c.start();
+        complete(
+            &mut c,
+            "fetch_subscription",
+            Ok(json!({
+                "body":"vless://00000000-0000-4000-8000-000000000002@192.0.2.2:443#TEST"
+            })),
+        );
+        assert!(c.ui.connecting());
+        assert!(!c.ui.busy.contains("subscription:test"));
+        assert!(!c.ui.busy.contains("save"));
     }
     #[test]
     fn completing_a_profile_save_cannot_override_a_more_recent_disconnect() {

@@ -44,7 +44,10 @@ data class UpdateUiState(
     val progress: Int? = null,
     val apkPath: String = "",
     val message: String = "",
-)
+) {
+    fun canCheckForUpdates(): Boolean = stage != UpdateStage.Downloading &&
+        stage != UpdateStage.Ready && stage != UpdateStage.AwaitingPermission
+}
 
 data class AndroidRelease(
     val version: String,
@@ -179,16 +182,17 @@ internal fun readUpdateFeed(input: InputStream, declaredLength: Long): String {
 internal fun selectAndroidRelease(releases: JSONArray, currentVersion: String): AndroidRelease? {
     val candidates = buildList {
         for (index in 0 until releases.length()) {
-            val release = releases.getJSONObject(index)
+            val release = releases.optJSONObject(index) ?: continue
             if (release.optBoolean("draft") || release.optBoolean("prerelease")) continue
             val match = VERSION_TAG.matchEntire(release.optString("tag_name")) ?: continue
-            val version = match.groupValues.drop(1).map(String::toInt)
+            val version = match.groupValues.drop(1).mapNotNull(String::toIntOrNull)
+            if (version.size != 3) continue
             if (compareVersions(version, parseVersion(currentVersion)) <= 0) continue
             val assets = release.optJSONArray("assets") ?: continue
             var apkName = ""
             var apkUrl = ""
             for (assetIndex in 0 until assets.length()) {
-                val asset = assets.getJSONObject(assetIndex)
+                val asset = assets.optJSONObject(assetIndex) ?: continue
                 val name = asset.optString("name")
                 if (name == "Warpy-Android.apk" || name.endsWith("-android-arm64-v8a.apk")) {
                     apkName = name

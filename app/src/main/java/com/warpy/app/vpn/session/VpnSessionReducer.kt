@@ -56,6 +56,7 @@ internal sealed interface VpnSessionEvent {
     data class RecoveryRequested(
         val generation: Long,
         val request: RecoveryRequest,
+        val observedConnectedAt: Long? = null,
     ) : VpnSessionEvent
     data class RecoverySucceeded(
         val generation: Long,
@@ -194,6 +195,11 @@ internal class VpnSessionReducer(
             )
         }
         is VpnSessionEvent.RecoveryRequested -> current(snapshot, event.generation) {
+            // A wake or watchdog probe may finish during or after another recovery
+            // without a generation change. Only act on the connection it tested.
+            if (event.observedConnectedAt != null &&
+                (snapshot.state != VpnState.Connected || snapshot.connectedAtElapsedMillis != event.observedConnectedAt)
+            ) return@current VpnSessionReduction(snapshot)
             if (event.request.returnToPreferred &&
                 (snapshot.state != VpnState.Connected || snapshot.runtimeProfileTag == snapshot.preferredProfileTag)
             ) return@current VpnSessionReduction(snapshot)

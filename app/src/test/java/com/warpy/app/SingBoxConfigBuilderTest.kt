@@ -10,6 +10,7 @@ import com.warpy.app.vpn.SingBoxConfigBuilder
 import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.json.JSONObject
@@ -23,6 +24,19 @@ class SingBoxConfigBuilderTest {
         password = "secret",
         allowInsecure = true,
     )
+
+    @Test
+    fun `empty include lists cannot silently change the tunnel scope on restart`() {
+        val settings = AppSettings(profiles = listOf(profile))
+        for (empty in listOf(emptySet(), setOf(" ", ""))) {
+            assertFailsWith<IllegalArgumentException> {
+                SingBoxConfigBuilder.build(settings.copy(appTunnelMode = AppTunnelMode.Include, tunneledApps = empty))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                SingBoxConfigBuilder.build(settings.copy(siteTunnelMode = AppTunnelMode.Include, tunneledSites = empty))
+            }
+        }
+    }
 
     @Test
     fun `runtime config contains only the active profile`() {

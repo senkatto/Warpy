@@ -5,7 +5,6 @@ import android.content.Intent
 import android.net.VpnService
 import androidx.core.content.ContextCompat
 import com.warpy.app.data.SettingsStore
-import com.warpy.app.model.AppTunnelMode
 
 internal sealed interface VpnPermissionState {
     data object Granted : VpnPermissionState
@@ -50,30 +49,18 @@ internal object VpnStartHelper {
             is VpnPermissionState.Failed -> return VpnLaunchResult.Failed(permission.message)
         }
 
-        val serviceIntent = Intent(context, WarpyService::class.java)
         val settings = runCatching { SettingsStore(context.applicationContext).load() }
             .getOrElse { return VpnLaunchResult.Failed("Не удалось прочитать настройки VPN") }
-        val config = if (settings.profile != null &&
-            (settings.appTunnelMode != AppTunnelMode.Include || settings.tunneledApps.isNotEmpty()) &&
-            (settings.siteTunnelMode != AppTunnelMode.Include || settings.tunneledSites.isNotEmpty())
-        ) {
-            runCatching { SingBoxConfigBuilder.build(settings) }.getOrDefault("")
-        } else {
-            ""
-        }
-
-        if (config.isNotBlank()) {
-            return launch(
-                context = context,
-                intent = serviceIntent
-                    .putExtra(WarpyService.EXTRA_CONFIG, config)
-                    .putExtra(WarpyService.EXTRA_STABILITY_MODE, settings.stabilityModeEnabled),
-            )
-        } else if (WarpyService.hasSavedConfig(context)) {
-            return launch(context, serviceIntent)
-        } else {
-            return VpnLaunchResult.MissingConfiguration
-        }
+        if (settings.profile == null) return VpnLaunchResult.MissingConfiguration
+        settings.tunnelSelectionError()?.let { return VpnLaunchResult.Failed(it) }
+        val config = runCatching { SingBoxConfigBuilder.build(settings) }
+            .getOrElse { return VpnLaunchResult.MissingConfiguration }
+        return launch(
+            context = context,
+            intent = Intent(context, WarpyService::class.java)
+                .putExtra(WarpyService.EXTRA_CONFIG, config)
+                .putExtra(WarpyService.EXTRA_STABILITY_MODE, settings.stabilityModeEnabled),
+        )
     }
 
     private fun launch(context: Context, intent: Intent): VpnLaunchResult =

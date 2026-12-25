@@ -71,12 +71,16 @@ internal class VpnCommandCoordinator(
         settings: AppSettings,
         config: String,
         forceRestart: Boolean,
-    ): VpnLaunchResult = VpnStartHelper.start(
-        context = appContext,
-        config = config,
-        stabilityModeEnabled = settings.stabilityModeEnabled,
-        forceRestart = forceRestart,
-    )
+    ): VpnLaunchResult {
+        if (settings.profile == null) return VpnLaunchResult.Failed("Сначала добавьте профиль")
+        settings.tunnelSelectionError()?.let { return VpnLaunchResult.Failed(it) }
+        return VpnStartHelper.start(
+            context = appContext,
+            config = config,
+            stabilityModeEnabled = settings.stabilityModeEnabled,
+            forceRestart = forceRestart,
+        )
+    }
 
     private companion object {
         const val RESTART_DEBOUNCE_MS = 800L

@@ -3,11 +3,33 @@ package com.warpy.app.updates
 import java.io.ByteArrayInputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import org.json.JSONArray
 
 class WarpyUpdaterTest {
+    @Test
+    fun updateCheckCannotReplacePendingDownloadOrInstallationPermission() {
+        for (stage in listOf(UpdateStage.Downloading, UpdateStage.Ready, UpdateStage.AwaitingPermission)) {
+            assertFalse(UpdateUiState(stage).canCheckForUpdates())
+        }
+        assertTrue(UpdateUiState(UpdateStage.Idle).canCheckForUpdates())
+        assertTrue(UpdateUiState(UpdateStage.Error).canCheckForUpdates())
+    }
+
+    @Test
+    fun skipsInvalidFeedEntriesWithoutHidingValidUpdate() {
+        val releases = JSONArray(
+            """[null,{"tag_name":"v99999999999.0.1"},
+              {"tag_name":"v1.0.15","assets":[null,
+                {"name":"Warpy-Android.apk","browser_download_url":"https://github.com/senkatto/Warpy/releases/download/v1.0.15/Warpy-Android.apk"}
+              ]}]""",
+        )
+        assertEquals("1.0.15", selectAndroidRelease(releases, "1.0.14")?.version)
+    }
+
     @Test
     fun boundsReleaseFeedWithAndWithoutContentLength() {
         val exact = ByteArray(MAX_RELEASE_FEED_BYTES.toInt()) { 'x'.code.toByte() }

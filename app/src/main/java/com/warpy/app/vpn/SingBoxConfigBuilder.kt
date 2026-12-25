@@ -9,6 +9,14 @@ import com.warpy.app.vpn.generated.CoreContract
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal fun AppSettings.tunnelSelectionError(): String? = when {
+    appTunnelMode == AppTunnelMode.Include && tunneledApps.none(String::isNotBlank) ->
+        "Выберите приложения для туннелирования"
+    siteTunnelMode == AppTunnelMode.Include && tunneledSites.none(String::isNotBlank) ->
+        "Добавьте сайты для туннелирования"
+    else -> null
+}
+
 object SingBoxConfigBuilder {
     private const val AD_RULE_SET_TAG = "warpy-ads"
     private const val TCP_CONNECT_TIMEOUT = "10s"
@@ -21,6 +29,7 @@ object SingBoxConfigBuilder {
         filesDir: String = "",
         localProxy: LocalProxyConfig? = null,
     ): String {
+        settings.tunnelSelectionError()?.let { throw IllegalArgumentException(it) }
         val inbounds = JSONArray().put(tunInbound(settings, dynamicMtu))
         val pair = settings.protocolPair()
         val probes = if (localProxy != null && pair != null) {

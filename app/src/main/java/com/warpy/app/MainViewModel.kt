@@ -151,7 +151,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkForUpdates(silent: Boolean = false) {
         if (silent && !uiVisible) return
-        if (updateCheckInFlight || _state.value.update.stage == UpdateStage.Downloading) return
+        val previous = _state.value.update
+        if (updateCheckInFlight || !previous.canCheckForUpdates()) return
         if (silent) {
             val now = SystemClock.elapsedRealtime()
             if (lastAutomaticUpdateCheckAt != 0L && now - lastAutomaticUpdateCheckAt < 5 * 60 * 1000L) return
@@ -165,6 +166,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 runCatching { updater.check() }
                     .onSuccess { release ->
+                        // The user may have started downloading or dismissed the banner meanwhile.
+                        if (silent && _state.value.update !== previous) return@onSuccess
                         pendingRelease = release
                         if (release != null) {
                             _state.value = _state.value.copy(
@@ -173,7 +176,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     version = release.version,
                                 ),
                             )
-                        } else if (!silent) {
+                        } else if (!silent || previous.stage == UpdateStage.Available) {
                             _state.value = _state.value.copy(update = UpdateUiState())
                         }
                     }
@@ -195,7 +198,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadUpdate() {
         val release = pendingRelease ?: return
-        if (_state.value.update.stage == UpdateStage.Downloading) return
+        val update = _state.value.update
+        if ((update.stage != UpdateStage.Available && update.stage != UpdateStage.Error) ||
+            update.version != release.version
+        ) return
         _state.value = _state.value.copy(
             update = UpdateUiState(
                 stage = UpdateStage.Downloading,
@@ -545,15 +551,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     internal fun startVpn(forceRestart: Boolean = false): VpnLaunchResult {
         cancelProfileProbes()
         val settings = _state.value.settings
-        val validationFailure = when {
-            settings.profiles.isEmpty() -> VpnLaunchResult.Failed("Сначала добавьте профиль")
-            settings.appTunnelMode == AppTunnelMode.Include && settings.tunneledApps.isEmpty() ->
-                VpnLaunchResult.Failed("Выберите приложения для туннелирования")
-            settings.siteTunnelMode == AppTunnelMode.Include && settings.tunneledSites.isEmpty() ->
-                VpnLaunchResult.Failed("Добавьте сайты для туннелирования")
-            else -> null
-        }
-        val result = validationFailure ?: vpnCommands.start(
+        val result = vpnCommands.start(
             settings = settings,
             config = configForCurrentSettings(),
             forceRestart = forceRestart,

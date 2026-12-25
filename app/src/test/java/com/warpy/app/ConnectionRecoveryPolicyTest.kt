@@ -51,7 +51,9 @@ class ConnectionRecoveryPolicyTest {
     @Test
     fun `interactive and failed tunnels keep prompt watchdog recovery`() {
         assertEquals(30_000L, tunnelWatchdogIntervalMillis(true, 0))
-        assertEquals(30_000L, tunnelWatchdogIntervalMillis(false, 1))
+        assertEquals(2_000L, tunnelWatchdogIntervalMillis(false, 1))
+        assertEquals(2_000L, tunnelWatchdogIntervalMillis(true, 1))
+        assertEquals(2_000L, tunnelWatchdogIntervalMillis(false, 1, wifiAtRisk = true, successfulChecks = 4))
     }
 
     @Test

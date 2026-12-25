@@ -19,6 +19,33 @@ class VpnSessionReducerTest {
     private val reducer = VpnSessionReducer(clock)
 
     @Test
+    fun `a late watchdog failure cannot cancel a switch or restart a recovered tunnel`() {
+        clock.now = 100L
+        val connected = connectedSession("profile_0")
+        val request = VpnSessionEvent.RecoveryRequested(
+            connected.generation,
+            RecoveryRequest("background-watchdog", false, true),
+            observedConnectedAt = connected.connectedAtElapsedMillis,
+        )
+        val recovery = reducer.reduce(connected, request)
+        assertIs<VpnSessionEffect.RecoverConnection>(recovery.effects.single())
+        assertTrue(reducer.reduce(recovery.snapshot, request).effects.isEmpty())
+        clock.now = 200L
+        val restored = reducer.reduce(
+            recovery.snapshot,
+            VpnSessionEvent.RecoverySucceeded(connected.generation, "profile_1"),
+        ).snapshot
+        val late = reducer.reduce(restored, request)
+        assertEquals(restored, late.snapshot)
+        assertTrue(late.effects.isEmpty())
+        assertEquals("profile_1", late.snapshot.runtimeProfileTag)
+        assertEquals("profile_0", late.snapshot.preferredProfileTag)
+        assertIs<VpnSessionEffect.RecoverConnection>(
+            reducer.reduce(restored, request.copy(observedConnectedAt = 200L)).effects.single(),
+        )
+    }
+
+    @Test
     fun `rapid duplicate start is idempotent`() {
         val first = reducer.reduce(
             VpnSessionSnapshot(),

@@ -41,10 +41,11 @@ internal class DefaultNetworkMonitor(
     private var preferredNetwork: Network? = null
     private var started = false
     private val handler = Handler(Looper.getMainLooper())
-    private var failedWifi: Network? = null
+    private var requestedForWifi: Network? = null
     private var cellularRequest: ConnectivityManager.NetworkCallback? = null
     private val expireFallback = Runnable {
-        updateCandidates { clearFallback() }
+        // Expiring the cellular request does not mean that Wi-Fi has recovered.
+        updateCandidates { releaseCellularRequest() }
     }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -92,6 +93,7 @@ internal class DefaultNetworkMonitor(
         override fun onLost(network: Network) = updateCandidates {
             Log.i(TAG, "Physical network lost: $network")
             candidates.remove(network)
+            if (requestedForWifi == network) releaseCellularRequest()
         }
     }
 
@@ -121,7 +123,10 @@ internal class DefaultNetworkMonitor(
                 val atRisk = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                     (candidate.weakSignal || candidate.losing ||
                         !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
-                if (failedWifi == network && !atRisk) clearFallback()
+                if (!atRisk) {
+                    candidate.probeFailed = false
+                    if (requestedForWifi == network) releaseCellularRequest()
+                }
                 PhysicalNetworkState(network, capabilities, candidate.linkProperties, atRisk)
                     .takeIf { it.isCandidate(candidate.blocked) }
             }
@@ -134,7 +139,7 @@ internal class DefaultNetworkMonitor(
                     isMetered = !state.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
                     isCurrent = state.network == currentNetwork,
                     isSystemPreferred = state.network == preferredNetwork,
-                    wifiProbeFailed = state.network == failedWifi,
+                    wifiProbeFailed = candidates[state.network]?.probeFailed == true,
                 )
             }
 
@@ -160,9 +165,10 @@ internal class DefaultNetworkMonitor(
     @Synchronized
     override fun reportWifiFailure(observed: UpstreamIdentity) {
         val state = activeState ?: return
-        if (!started || !state.wifiAtRisk || state.toIdentity() != observed || failedWifi == state.network) return
-        clearFallback()
-        failedWifi = state.network
+        if (!started || !state.wifiAtRisk || state.toIdentity() != observed || requestedForWifi == state.network) return
+        releaseCellularRequest()
+        candidates[state.network]?.probeFailed = true
+        requestedForWifi = state.network
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -178,9 +184,9 @@ internal class DefaultNetworkMonitor(
         publishBestNetwork()
     }
 
-    private fun clearFallback() {
+    private fun releaseCellularRequest() {
         handler.removeCallbacks(expireFallback)
-        failedWifi = null
+        requestedForWifi = null
         cellularRequest?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
         cellularRequest = null
     }
@@ -221,7 +227,7 @@ internal class DefaultNetworkMonitor(
     override fun stop() {
         if (!started) return
         started = false
-        clearFallback()
+        releaseCellularRequest()
         handler.removeCallbacksAndMessages(null)
         runCatching {
             connectivity.unregisterNetworkCallback(callback)
@@ -246,6 +252,7 @@ internal class DefaultNetworkMonitor(
         var blocked: Boolean = false,
         var weakSignal: Boolean = false,
         var losing: Boolean = false,
+        var probeFailed: Boolean = false,
     )
 
     private companion object {

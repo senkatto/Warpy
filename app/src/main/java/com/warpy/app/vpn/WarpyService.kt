@@ -300,7 +300,11 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 return Service.START_NOT_STICKY
             }
             ACTION_QUERY_STATUS -> {
-                if (commandServer == null) {
+                val snapshot = sessionRuntime?.snapshot()
+                if (snapshot != null) {
+                    // A UI or tile query must not persist a stale snapshot during handoff.
+                    broadcastStatus(snapshot.toPublication(), statusMessage(snapshot))
+                } else if (commandServer == null) {
                     val savedConfig = loadLastConfig()
                     if (loadShouldBeRunning() && savedConfig.isNotBlank()) {
                         stabilityMode = loadStabilityMode()
@@ -309,8 +313,6 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                         publishSessionSnapshot(VpnSessionSnapshot(), stopWhenStopped = false)
                         stopSelf()
                     }
-                } else {
-                    sessionRuntime?.snapshot()?.let(::publishSessionSnapshot)
                 }
             }
             ACTION_KEEPALIVE -> {
@@ -1201,6 +1203,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 runtime.dispatch(
                     VpnSessionEvent.RecoveryRequested(
                         generation = snapshot.generation,
+                        observedConnectedAt = snapshot.connectedAtElapsedMillis,
                         request = RecoveryRequest(
                             reason = "$reason/wake",
                             probeBeforeRefresh = false,
@@ -1635,8 +1638,14 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         stopWhenStopped: Boolean,
     ) {
         vpnState = snapshot.state
-        activeOutboundTag = snapshot.runtimeProfileTag ?: activeOutboundTag
-        val message = when (snapshot.state) {
+        publishStatus(snapshot.toPublication(), statusMessage(snapshot))
+        if (stopWhenStopped && snapshot.state == VpnState.Stopped) {
+            stopSelf()
+        }
+    }
+
+    private fun statusMessage(snapshot: VpnSessionSnapshot): String =
+        when (snapshot.state) {
             VpnState.Stopped -> MESSAGE_STOPPED
             VpnState.Starting -> MESSAGE_STARTING
             VpnState.Validating -> MESSAGE_CHECKING_PROFILE
@@ -1645,11 +1654,6 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             VpnState.Stopping -> "Остановка VPN"
             VpnState.Error -> snapshot.lastError ?: "Не удалось подключиться"
         }
-        publishStatus(snapshot.toPublication(), message)
-        if (stopWhenStopped && snapshot.state == VpnState.Stopped) {
-            stopSelf()
-        }
-    }
 
     private fun publishStatus(
         publication: VpnSessionPublication,
@@ -1680,6 +1684,10 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             saveStatusEvent(publication.status.wireValue, message)
             updateForegroundMessage(message)
         }
+        broadcastStatus(publication, message)
+    }
+
+    private fun broadcastStatus(publication: VpnSessionPublication, message: String) {
         sendBroadcast(
             Intent(ACTION_STATUS)
                 .setPackage(packageName)
@@ -1758,11 +1766,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 val atRisk = networkMonitor?.currentState()?.wifiAtRisk == true
                 val interactive = powerManager.isInteractive
                 val interval = tunnelWatchdogIntervalMillis(interactive, consecutiveFailures, atRisk, successfulChecks)
-                delay(if (pair == null) interval else minOf(interval, when {
-                    consecutiveFailures > 0 -> 2_000L
-                    interactive -> 20_000L
-                    else -> 60_000L
-                }))
+                delay(if (pair == null) interval else minOf(interval, if (interactive) 20_000L else 60_000L))
                 if (serviceDestroyed ||
                     !loadShouldBeRunning() ||
                     vpnState != VpnState.Connected ||
@@ -1792,7 +1796,8 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                         runtime.dispatch(
                             VpnSessionEvent.RecoveryRequested(
                                 snapshot.generation,
-                                RecoveryRequest(
+                                observedConnectedAt = snapshot.connectedAtElapsedMillis,
+                                request = RecoveryRequest(
                                     reason = "vless-restored",
                                     probeBeforeRefresh = false,
                                     resetConnectionsOnSuccess = false,
@@ -1812,6 +1817,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 runtime.dispatch(
                     VpnSessionEvent.RecoveryRequested(
                         generation = snapshot.generation,
+                        observedConnectedAt = snapshot.connectedAtElapsedMillis,
                         request = RecoveryRequest(
                             reason = "background-watchdog",
                             probeBeforeRefresh = false,
@@ -2060,12 +2066,6 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
 
         fun isActiveStatus(status: String?): Boolean =
             status == STATUS_CONNECTED || status == STATUS_CONNECTING
-
-        fun hasSavedConfig(context: Context): Boolean =
-            context.getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE).let { prefs ->
-                prefs.getBoolean(KEY_CONFIG_SAVED, false) ||
-                    prefs.getString(KEY_LAST_CONFIG, "").orEmpty().isNotBlank()
-            }
 
         fun statusEvents(context: Context): List<String> =
             context.getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE)

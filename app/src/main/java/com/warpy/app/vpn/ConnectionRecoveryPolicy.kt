@@ -77,10 +77,10 @@ internal fun tunnelWatchdogIntervalMillis(
     wifiAtRisk: Boolean = false,
     successfulChecks: Int = 0,
 ): Long = when {
-    wifiAtRisk && consecutiveFailures > 0 -> 2_000L
+    consecutiveFailures > 0 -> 2_000L
     wifiAtRisk && successfulChecks == 0 -> 1_000L
     wifiAtRisk && successfulChecks < 4 -> 6_000L
-    wifiAtRisk || isInteractive || consecutiveFailures > 0 -> 30_000L
+    wifiAtRisk || isInteractive -> 30_000L
     else -> 5 * 60_000L
 }
 

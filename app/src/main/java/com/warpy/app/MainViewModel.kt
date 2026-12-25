@@ -22,6 +22,7 @@ import com.warpy.app.model.VpnStatus
 import com.warpy.app.model.VpnProfile
 import com.warpy.app.vpn.SingBoxConfigBuilder
 import com.warpy.app.vpn.protocolPair
+import com.warpy.app.vpn.tunnelSelectionError
 import com.warpy.app.vpn.ProfileProbeService
 import com.warpy.app.vpn.ProfileProbeRequest
 import com.warpy.app.vpn.ProfileLatencyProbe
@@ -77,6 +78,17 @@ internal enum class ProfileRemovalRuntimeAction {
     Keep,
     Restart,
     Stop,
+}
+
+private val MainUiState.connectionActive: Boolean
+    get() = vpnStartPending || diagnostics.status == VpnStatus.Connected || diagnostics.status == VpnStatus.Connecting
+
+internal fun MainUiState.profileChangeError(
+    serviceShouldRun: Boolean,
+    action: ProfileRemovalRuntimeAction = ProfileRemovalRuntimeAction.Restart,
+): String? {
+    if (action != ProfileRemovalRuntimeAction.Restart || (!connectionActive && !serviceShouldRun)) return null
+    return settings.tunnelSelectionError()
 }
 
 internal fun profileRemovalRuntimeAction(
@@ -384,8 +396,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = _state.value
         val merged = mergeImportedProfiles(current.settings.profiles, importedProfiles)
             ?: return Result.failure(IllegalArgumentException("Не удалось разобрать профили из подписки"))
-        val wasRunning = current.diagnostics.status == VpnStatus.Connected ||
-            current.diagnostics.status == VpnStatus.Connecting ||
+        val wasRunning = current.connectionActive ||
             com.warpy.app.vpn.WarpyService.shouldBeRunning(getApplication())
         val nextSettings = current.settings.copy(
             profiles = merged.profiles,
@@ -414,8 +425,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             dismissImportedProfilePrompt()
             return
         }
-        if (!updateSettings(settings.copy(activeProfileIndex = index))) return
-        _state.value = _state.value.copy(pendingImportedProfileIndex = null)
+        dismissImportedProfilePrompt()
+        if (!saveProfileChange(settings.copy(activeProfileIndex = index))) return
         regenerateConfig()
         restartActiveRuntimeNow()
     }
@@ -427,8 +438,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteProfile(index: Int) {
         val current = _state.value
         val settings = current.settings.removeProfile(index) ?: return
-        val uiConnectionActive = current.diagnostics.status == VpnStatus.Connected ||
-            current.diagnostics.status == VpnStatus.Connecting
+        val uiConnectionActive = current.connectionActive
         val serviceShouldRun = com.warpy.app.vpn.WarpyService.shouldBeRunning(getApplication())
         val pair = current.settings.protocolPair()
         val runtimeAction = if (pair != null && index <= maxOf(pair.primary, pair.backup) &&
@@ -441,7 +451,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             uiConnectionActive = uiConnectionActive,
             serviceShouldRun = serviceShouldRun,
         )
-        if (!updateSettings(settings)) return
+        if (!saveProfileChange(settings, runtimeAction, serviceShouldRun)) return
         _state.value = _state.value.copy(
             diagnostics = _state.value.diagnostics.copy(
                 runtimeProfileIndex = current.diagnostics.runtimeProfileIndex
@@ -461,7 +471,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val settings = _state.value.settings
         if (index !in settings.profiles.indices) return
         cancelProfileProbes()
-        if (!updateSettings(settings.copy(activeProfileIndex = index))) return
+        if (!saveProfileChange(settings.copy(activeProfileIndex = index))) return
 
         clearCommandError()
         regenerateConfig()
@@ -790,6 +800,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun configForCurrentSettings(): String {
         regenerateConfig()
         return _state.value.diagnostics.generatedConfig
+    }
+
+    private fun saveProfileChange(
+        settings: AppSettings,
+        action: ProfileRemovalRuntimeAction = ProfileRemovalRuntimeAction.Restart,
+        serviceShouldRun: Boolean = com.warpy.app.vpn.WarpyService.shouldBeRunning(getApplication()),
+    ): Boolean {
+        // Keep the running profile in the saved list when the replacement cannot start.
+        _state.value.profileChangeError(serviceShouldRun, action)?.let {
+            fail(it)
+            return false
+        }
+        return updateSettings(settings)
     }
 
     private fun updateSettings(settings: AppSettings, reportFailure: Boolean = true): Boolean {

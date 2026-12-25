@@ -664,7 +664,7 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
                         onClick = {
                             viewModel.deleteProfile(index)
                             deleteProfileIndex = null
-                            if (state.settings.profiles.size == 1) {
+                            if (state.settings.profiles.size == 1 || viewModel.state.value.commandError != null) {
                                 showProfiles = false
                             }
                         },

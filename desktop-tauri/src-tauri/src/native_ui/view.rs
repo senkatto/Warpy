@@ -163,7 +163,7 @@ impl Builder<'_> {
     }
     fn close(&mut self, id: &str, x: f32, y: f32) {
         self.l(
-            if id == "close-tunneling" {
+            if matches!(id, "close-tunneling" | "close-reserves") {
                 "←"
             } else {
                 "✕"
@@ -544,10 +544,162 @@ impl Builder<'_> {
             self.hit(id, r![x, 40, 34, 34], "click");
         }
     }
+    fn reserve_profiles(&mut self, ru: bool) {
+        self.close("close-reserves", 40., 46.);
+        self.l(
+            if ru {
+                "Резервные профили"
+            } else {
+                "Backup profiles"
+            },
+            r![80, 44, 226, 34],
+            17,
+            "#fff",
+            600,
+            "left",
+            false,
+        );
+        self.l(
+            format!("{} / {}", self.ui.reserve_draft.len(), config::MAX_RESERVES),
+            r![307, 44, 65, 34],
+            13,
+            "#55dca7",
+            600,
+            "right",
+            false,
+        );
+        self.l(
+            if ru {
+                "Добавляйте профили по порядку. Сначала Warpy проверит парный Hysteria2, затем резерв. Когда основной профиль заработает, Warpy вернётся к нему."
+            } else {
+                "Add backups in priority order. Warpy tries paired Hysteria2 first, then your backups. It switches back once the primary is stable."
+            },
+            r![46, 88, 330, 64], 11, "#aaaab0", 400, "left", true,
+        );
+        let auto = config::backup_index(self.ui.profiles(), self.ui.active());
+        let max = (self.ui.profiles().len() as f32 * 56. - 444.).max(0.);
+        let scroll = self
+            .ui
+            .scroll
+            .get("settings-reserves")
+            .copied()
+            .unwrap_or(0.)
+            .clamp(0., max);
+        self.clip("settings-reserves", r![40, 158, 340, 444], max);
+        for (i, p) in self.ui.profiles().iter().enumerate() {
+            let y = 158. + i as f32 * 56. - scroll;
+            if y + 52. <= 158. || y >= 601. {
+                continue;
+            }
+            let id = format!("reserve:{}", self.ui.profile_ids[i]);
+            let rank = self
+                .ui
+                .reserve_draft
+                .iter()
+                .position(|k| k == &self.ui.profile_ids[i]);
+            let label = if let Some(pos) = rank {
+                format!("{}  ×", pos + 1)
+            } else if i == self.ui.active() {
+                if ru {
+                    "Основной".into()
+                } else {
+                    "Primary".into()
+                }
+            } else if Some(i) == auto {
+                if ru {
+                    "Авто".into()
+                } else {
+                    "Auto".into()
+                }
+            } else {
+                "+".into()
+            };
+            let enabled = rank.is_some()
+                || (i != self.ui.active()
+                    && Some(i) != auto
+                    && self.ui.reserve_draft.len() < config::MAX_RESERVES);
+            self.rect(
+                r![44, y + 1., 332, 51],
+                if rank.is_some() {
+                    "#0b211c"
+                } else if enabled && self.ui.hover == id {
+                    "#202023"
+                } else {
+                    "#151517"
+                },
+                12,
+                0,
+            );
+            self.l(
+                self.ui.profile_display(p).0,
+                r![56, y + 8., 227, 16],
+                12,
+                "#eee",
+                600,
+                "left",
+                false,
+            );
+            self.l(
+                format!(
+                    "{} · {}:{}",
+                    text(p, "protocol"),
+                    text(p, "host"),
+                    p["port"]
+                ),
+                r![56, y + 27., 227, 15],
+                10,
+                "#98989f",
+                400,
+                "left",
+                false,
+            );
+            self.l(
+                label,
+                r![285, y + 1., 78, 51],
+                if enabled { 15 } else { 11 },
+                if enabled { "#55dca7" } else { "#888" },
+                600,
+                "right",
+                false,
+            );
+            if enabled {
+                let top = (y + 1.).max(158.);
+                self.hit(&id, r![44, top, 332, (y + 52.).min(602.) - top], "click");
+            }
+        }
+        self.unclip();
+    }
+
     fn settings(&mut self) {
         self.scene.hits.clear();
         self.scene.scrolls.clear();
         self.rect(r![20, 20, 380, 680], "#09090b", 36, 0);
+        let ru = text(&self.ui.settings, "lang") == "ru";
+        if self.ui.reserves_open {
+            self.reserve_profiles(ru);
+        } else {
+            self.settings_body(ru);
+        }
+        self.button(
+            "btn-save-settings",
+            self.ui.t("saveBtn"),
+            r![40, 615, 340, 37],
+            true,
+            13,
+            10,
+            !self.ui.dirty_settings() || self.ui.busy.contains("save"),
+        );
+        self.l(
+            format!("v{}", self.ui.version),
+            r![40, 666, 340, 14],
+            10,
+            "#555558",
+            400,
+            "center",
+            false,
+        );
+    }
+    fn settings_body(&mut self, ru: bool) {
         let tunneling = self.ui.tunneling;
         self.close(
             if tunneling {
@@ -576,7 +728,14 @@ impl Builder<'_> {
         } else {
             "settings-main-page"
         };
-        let max = if tunneling { 0. } else { 23. };
+        let offer_reserves = self.ui.profiles().len() >= 2 || !self.ui.reserve_draft.is_empty();
+        let max = if tunneling {
+            0.
+        } else if offer_reserves {
+            67.
+        } else {
+            23.
+        };
         let scroll = self.ui.scroll.get(id).copied().unwrap_or(0.).clamp(0., max);
         self.clip(id, r![40, 98, 340, 505], max);
         let mut y = 98. - scroll;
@@ -618,8 +777,53 @@ impl Builder<'_> {
                 "left",
                 false,
             );
-            self.hit("btn-open-tunneling", r![44, y, 332, 54], "click");
+            let top = y.max(98.);
+            if y + 54. > top {
+                self.hit(
+                    "btn-open-tunneling",
+                    r![44, top, 332, y + 54. - top],
+                    "click",
+                );
+            }
             y += 54.;
+            if offer_reserves {
+                self.rect(r![44, y, 332, 1], "#17171a", 0, 0);
+                self.l(
+                    if ru {
+                        "Резервные профили"
+                    } else {
+                        "Backup profiles"
+                    },
+                    r![46, y, 238, 44],
+                    12,
+                    "#55dca7",
+                    600,
+                    "left",
+                    false,
+                );
+                self.l(
+                    format!(
+                        "{} / {}   ›",
+                        self.ui.reserve_draft.len(),
+                        config::MAX_RESERVES
+                    ),
+                    r![285, y, 86, 44],
+                    13,
+                    "#aaaab0",
+                    500,
+                    "right",
+                    false,
+                );
+                let top = y.max(98.);
+                if y + 44. > top {
+                    self.hit(
+                        "btn-open-reserves",
+                        r![44, top, 332, y + 44. - top],
+                        "click",
+                    );
+                }
+                y += 44.;
+            }
             for (id, key, help) in [
                 ("s-resume-on-boot", "resumeOnBoot", ""),
                 ("s-kill-switch", "killSwitch", "killSwitchTooltip"),
@@ -838,24 +1042,6 @@ impl Builder<'_> {
             }
         }
         self.unclip();
-        self.button(
-            "btn-save-settings",
-            self.ui.t("saveBtn"),
-            r![40, 615, 340, 37],
-            true,
-            13,
-            10,
-            !self.ui.dirty_settings() || self.ui.busy.contains("save"),
-        );
-        self.l(
-            format!("v{}", self.ui.version),
-            r![40, 666, 340, 14],
-            10,
-            "#555558",
-            400,
-            "center",
-            false,
-        );
     }
     fn update_label(&self) -> String {
         if self.ui.update_installing {

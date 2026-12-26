@@ -58,6 +58,7 @@ enum Purpose {
 }
 enum AfterSave {
     Settings(bool),
+    Reserves,
     Profiles(bool),
     StartAfterProfiles,
     Import(usize),
@@ -97,7 +98,6 @@ pub(super) struct Controller {
     metrics_pending: bool,
     status_failures: u32,
     bootstrap_pending: bool,
-    runtime_keys: Vec<String>,
     tray_signature: String,
     tray_dirty: bool,
     recovery_pending: bool,
@@ -150,7 +150,6 @@ impl Controller {
             metrics_pending: false,
             status_failures: 0,
             bootstrap_pending: true,
-            runtime_keys: Vec::new(),
             tray_signature: String::new(),
             tray_dirty: true,
             recovery_pending: false,
@@ -266,12 +265,24 @@ impl Controller {
     }
     fn apply_snapshot(&mut self, snapshot: &Value, alert: bool) {
         let old = self.ui.status.clone();
+        let old_slot = self.ui.active_slot;
         self.tray_dirty = true;
         let now = self.now();
         if text(snapshot, "status").starts_with("Connected") {
             self.ui.command_error.clear();
         }
         self.ui.service_snapshot(snapshot, now, unix());
+        if self.ui.active_slot != old_slot {
+            self.abort_ping();
+            self.ui.ping = None;
+            self.ui.last_stats = None;
+            self.ui.speed = "—".into();
+            self.next_ping = 0.;
+            self.next_metrics = 0.;
+            if self.ui.speedtest.running {
+                self.close_speed();
+            }
+        }
         if self.ui.connected() {
             if old != "connected" {
                 self.request(
@@ -336,11 +347,6 @@ impl Controller {
                 match result {
                     Ok(value) => {
                         self.apply_snapshot(&value, false);
-                        if self.ui.connected() {
-                            if let Some(p) = self.ui.profile() {
-                                self.runtime_keys = vec![config::profile_key(p)];
-                            }
-                        }
                         let flags = match &self.backend {
                             Backend::Native(app) => {
                                 let state = app.state::<super::super::AppState>();
@@ -496,7 +502,6 @@ impl Controller {
                         Ok(value) => {
                             self.apply_snapshot(&value, false);
                             if text(&value, "status") == "Stopped" {
-                                self.runtime_keys.clear();
                                 if restart && !self.ui.profiles().is_empty() {
                                     self.start();
                                 }
@@ -519,15 +524,22 @@ impl Controller {
                         let previous = self.ui.settings.clone();
                         self.ui.settings = next;
                         if !self.ui.open(Overlay::Settings)
-                            || matches!(after, AfterSave::Settings(_))
+                            || matches!(after, AfterSave::Settings(_) | AfterSave::Reserves)
                         {
                             self.ui.load_fields();
+                        } else if previous["profiles"] != self.ui.settings["profiles"] {
+                            self.ui.profile_ids =
+                                self.ui.profiles().iter().map(config::reserve_id).collect();
+                            self.ui
+                                .reserve_draft
+                                .retain(|id| self.ui.profile_ids.contains(id));
                         }
                         if previous["profiles"] != self.ui.settings["profiles"]
                             && self.ui.confirming.as_deref().is_some_and(|action| {
                                 action.starts_with("delete-profile:")
                                     || action.starts_with("delete-group:")
                                     || action.starts_with("connect-import:")
+                                    || action == "save-reserves"
                             })
                         {
                             self.ui.confirming = None;
@@ -1002,9 +1014,9 @@ impl Controller {
                 self.ui.alert_until = 0.;
                 self.ui.animation_start = self.now();
                 self.ui.connected_at = None;
-                self.runtime_keys = indexes
+                self.ui.runtime_keys = indexes
                     .iter()
-                    .map(|i| config::profile_key(&self.ui.profiles()[*i]))
+                    .map(|i| config::reserve_id(&self.ui.profiles()[*i]))
                     .collect();
                 self.request("start_vpn",json!({"config":config.to_string(),"killSwitch":self.ui.settings["killSwitch"]==true}),Purpose::Start(generation));
             }
@@ -1054,7 +1066,7 @@ impl Controller {
         }
         self.dirty = true;
     }
-    fn save(&mut self, next: Value, after: AfterSave) {
+    fn save(&mut self, mut next: Value, after: AfterSave) {
         if !self.ui.loaded {
             self.ui.message(self.ui.t("settingsLoadError"));
             return;
@@ -1064,8 +1076,19 @@ impl Controller {
         }
         // A rejected restart must leave the saved profile and running tunnel in sync.
         // Removing the final profile stops the tunnel without starting a replacement.
-        let replacing = matches!(after, AfterSave::Profiles(true) | AfterSave::Settings(true))
-            && (self.ui.connected() || self.ui.connecting());
+        if next["profiles"] != self.ui.settings["profiles"] {
+            let ids = next["profiles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(config::reserve_id)
+                .collect::<Vec<_>>();
+            next["reserveProfiles"] = json!(config::reserve_ids(&next, &ids));
+        }
+        let replacing = matches!(
+            after,
+            AfterSave::Profiles(true) | AfterSave::Settings(true) | AfterSave::Reserves
+        ) && (self.ui.connected() || self.ui.connecting());
         if (replacing || matches!(after, AfterSave::StartAfterProfiles))
             && next["profiles"].as_array().is_some_and(|p| !p.is_empty())
         {
@@ -1086,7 +1109,7 @@ impl Controller {
     fn after_save(&mut self, previous: Value, after: AfterSave) {
         self.tray_dirty = true;
         match after {
-            AfterSave::Settings(changed) => {
+            AfterSave::Settings(_) | AfterSave::Reserves => {
                 self.ui.hide(Overlay::Settings);
                 self.ui.hide(Overlay::Unsaved);
                 self.request(
@@ -1094,8 +1117,14 @@ impl Controller {
                     json!({"enabled":self.ui.settings["resumeOnBoot"]==true}),
                     Purpose::Ignore,
                 );
-                if changed && (self.ui.connected() || self.ui.connecting()) {
-                    self.confirm("restart", self.ui.t("restartConfirm"));
+                if self.ui.command.as_deref() != Some("stop")
+                    && (self.ui.connected() || self.ui.connecting())
+                {
+                    if matches!(after, AfterSave::Reserves) {
+                        self.stop(true);
+                    } else if matches!(after, AfterSave::Settings(true)) {
+                        self.confirm("restart", self.ui.t("restartConfirm"));
+                    }
                 }
             }
             AfterSave::Profiles(restart) => {
@@ -1148,11 +1177,20 @@ impl Controller {
     }
     fn save_settings(&mut self) {
         let next = self.ui.draft();
+        if next["reserveProfiles"] != self.ui.settings["reserveProfiles"]
+            && (self.ui.connected() || self.ui.connecting())
+        {
+            self.ui.hide(Overlay::Unsaved);
+            self.confirm("save-reserves", self.ui.t("restartConfirm"));
+            return;
+        }
         let changed = tunnel_changed(&self.ui.settings, &next);
         self.save(next, AfterSave::Settings(changed));
     }
     fn settings_close(&mut self) {
-        if self.ui.tunneling {
+        if self.ui.reserves_open {
+            self.ui.reserves_open = false;
+        } else if self.ui.tunneling {
             self.ui.tunneling = false;
         } else if self.ui.dirty_settings() {
             self.ui.show(Overlay::Unsaved);
@@ -1299,13 +1337,13 @@ impl Controller {
             .find(|p| config::profile_key(p) == text(&self.ui.settings, "preferredProfileKey"))
             .and_then(|p| imports::find_profile(&next_profiles, p, &id))
             .unwrap_or(first);
-        let backup_key = |profiles: &[Value], index| {
-            config::backup_index(profiles, index).map(|i| config::profile_key(&profiles[i]))
+        let queue = |profiles: &[Value], index| {
+            config::runtime_indexes(profiles, index, &self.ui.settings)
+                .into_iter()
+                .map(|i| config::reserve_id(&profiles[i]))
+                .collect::<Vec<_>>()
         };
-        let restart = self.ui.profile().map(config::profile_key)
-            != next_profiles.get(active).map(config::profile_key)
-            || backup_key(self.ui.profiles(), self.ui.active())
-                != backup_key(&next_profiles, active);
+        let restart = queue(self.ui.profiles(), self.ui.active()) != queue(&next_profiles, active);
         let mut next = self.ui.settings.clone();
         next["profiles"] = json!(next_profiles);
         next["active"] = active.into();
@@ -1416,9 +1454,10 @@ impl Controller {
             })
             .unwrap_or(0);
         let mut next = self.ui.settings.clone();
-        let restart = indexes.contains(&self.ui.active())
-            || config::backup_index(self.ui.profiles(), self.ui.active())
-                .is_some_and(|backup| indexes.contains(&backup));
+        let restart =
+            config::runtime_indexes(self.ui.profiles(), self.ui.active(), &self.ui.settings)
+                .iter()
+                .any(|i| indexes.contains(i));
         next["profiles"] = json!(remaining);
         next["active"] = active.into();
         next["preferredProfileKey"] = remaining
@@ -1592,6 +1631,30 @@ impl Controller {
         self.dirty = true;
     }
     fn action(&mut self, id: &str) {
+        if let Some(key) = id.strip_prefix("reserve:") {
+            if !self.ui.reserves_open
+                || !self.ui.open(Overlay::Settings)
+                || self.ui.busy.contains("save")
+            {
+                return;
+            }
+            let Some(index) = self.ui.profile_ids.iter().position(|k| k == key) else {
+                return;
+            };
+            if let Some(position) = self.ui.reserve_draft.iter().position(|k| k == key) {
+                self.ui.reserve_draft.remove(position);
+            } else if self.ui.reserve_draft.len() < config::MAX_RESERVES
+                && index != self.ui.active()
+                && config::backup_index(self.ui.profiles(), self.ui.active()) != Some(index)
+            {
+                if !config::valid_reserve(&self.ui.profiles()[index]) {
+                    self.ui.message(self.ui.t("invalidFormat"));
+                } else {
+                    self.ui.reserve_draft.push(key.to_owned());
+                }
+            }
+            return;
+        }
         if let Some(index) = id
             .strip_prefix("select-profile:")
             .and_then(|v| v.parse::<usize>().ok())
@@ -1715,6 +1778,11 @@ impl Controller {
                 self.ui.scroll.insert("settings-tunneling-page".into(), 0.);
             }
             "close-tunneling" => self.ui.tunneling = false,
+            "btn-open-reserves" => {
+                self.ui.reserves_open = true;
+                self.ui.scroll.insert("settings-reserves".into(), 0.);
+            }
+            "close-reserves" => self.ui.reserves_open = false,
             "btn-save-settings" | "settings-unsaved-save" => self.save_settings(),
             "settings-unsaved-discard" => {
                 self.ui.load_fields();
@@ -1841,6 +1909,8 @@ impl Controller {
             } else {
                 self.save_selection(index, AfterSave::StartAfterProfiles);
             }
+        } else if action == "save-reserves" {
+            self.save(self.ui.draft(), AfterSave::Reserves);
         } else if action == "restart" {
             self.stop(true);
         } else if action == "install-update" {
@@ -1864,6 +1934,8 @@ impl Controller {
             }
             if self.ui.open(Overlay::Message) {
                 self.ui.hide(Overlay::Message);
+            } else if self.ui.open(Overlay::Confirm) {
+                self.action("btn-confirm-cancel");
             } else if self.ui.open(Overlay::Unsaved) {
                 self.ui.hide(Overlay::Unsaved);
             } else if self.ui.open(Overlay::Settings) {
@@ -2005,6 +2077,7 @@ fn new_id() -> String {
 }
 fn tunnel_changed(a: &Value, b: &Value) -> bool {
     [
+        "reserveProfiles",
         "adblock",
         "quic",
         "lan",
@@ -2229,6 +2302,114 @@ mod tests {
     }
 
     const SECOND_LINK: &str = "vless://00000000-0000-4000-8000-000000000002@192.0.2.2:443#TEST2";
+
+    #[test]
+    fn reserve_selection_uses_explicit_order_and_survives_reload() {
+        let mut c = controller();
+        c.ui.settings["profiles"].as_array_mut().unwrap().extend([
+            config::parse_link(SECOND_LINK).unwrap(),
+            json!({"protocol":"hysteria2","host":"192.0.2.1","port":2443,"uuid":"auth"}),
+            json!({"protocol":"socks","host":"192.0.2.3","port":1080}),
+            json!({"protocol":"socks","host":"192.0.2.4","port":1080}),
+        ]);
+        c.action("btn-settings");
+        let settings = view::build(&c.ui, 0., 0);
+        assert!(settings
+            .hits
+            .iter()
+            .any(|item| item.id == "btn-open-reserves"));
+        c.action("btn-open-reserves");
+        let panel = view::build(&c.ui, 0., 0);
+        let choices: Vec<_> = panel
+            .hits
+            .iter()
+            .filter(|h| h.id.starts_with("reserve:"))
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(choices.len(), 3);
+        c.action(choices[1]);
+        c.action(choices[0]);
+        c.action(choices[2]);
+        c.action(choices[2]);
+        c.action("reserve:removed");
+        assert!(c.ui.dirty_settings());
+        c.save_settings();
+        complete(&mut c, "save_settings", Ok(Value::Null));
+        let mut ui = Ui::new();
+        ui.load_settings(c.ui.settings.clone()).unwrap();
+        let (cfg, slots) = config::runtime(ui.profiles(), 0, &ui.settings, false).unwrap();
+        assert_eq!(slots, vec![0, 2, 3, 1]);
+        assert_eq!(cfg["warpyFailover"], true);
+        let (prepared, control) = crate::vpn_selector::prepare_config(&cfg.to_string()).unwrap();
+        assert!(!prepared.contains("warpyFailover"));
+        assert_eq!(control.unwrap().failover_order().len(), 4);
+        assert_eq!(
+            cfg["outbounds"][0]["outbounds"],
+            json!(["profile-1", "profile-2", "profile-3", "profile-4"])
+        );
+        ui.service_snapshot(
+            &json!({"status":"Connected","onBackup":true,"activeSlot":2}),
+            0.,
+            0,
+        );
+        assert_eq!(ui.displayed_active(), 3);
+        ui.service_snapshot(
+            &json!({"status":"Connected","onBackup":true,"activeSlot":3}),
+            0.,
+            0,
+        );
+        assert_eq!(ui.displayed_active(), 1);
+        ui.service_snapshot(
+            &json!({"status":"Connected","onBackup":false,"activeSlot":0}),
+            0.,
+            0,
+        );
+        assert_eq!(ui.displayed_active(), 0);
+    }
+
+    #[test]
+    fn changing_running_reserves_needs_confirmation_and_removal_stops_old_runtime() {
+        let mut c = controller();
+        c.ui.settings["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .push(config::parse_link(SECOND_LINK).unwrap());
+        c.apply_snapshot(&json!({"status":"Connected","desiredRunning":true}), false);
+        c.action("btn-settings");
+        c.action("btn-open-reserves");
+        c.action(&format!("reserve:{}", c.ui.profile_ids[1]));
+        c.save_settings();
+        assert_eq!(c.ui.confirming.as_deref(), Some("save-reserves"));
+        c.action("btn-confirm-cancel");
+        assert!(!c.ui.busy.contains("save"));
+        assert_eq!(c.ui.settings["reserveProfiles"], json!([]));
+        assert!(c.ui.connected());
+        c.save_settings();
+        c.confirm_action();
+        complete(&mut c, "save_settings", Ok(Value::Null));
+        assert_eq!(c.ui.command.as_deref(), Some("stop"));
+        complete(&mut c, "stop_vpn", Ok(Value::Null));
+        complete(
+            &mut c,
+            "get_vpn_runtime_snapshot",
+            Ok(json!({"status":"Stopped","desiredRunning":false})),
+        );
+        assert!(requests(&c)
+            .iter()
+            .any(|(_, name, data)| name == "start_vpn"
+                && text(data, "config").contains("warpyFailover")));
+        complete(&mut c, "start_vpn", Ok(Value::Null));
+        complete(
+            &mut c,
+            "get_vpn_runtime_snapshot",
+            Ok(json!({"status":"Connected","onBackup":true,"activeSlot":1})),
+        );
+        assert_eq!(c.ui.displayed_active(), 1);
+        c.delete_profiles(&[1], None);
+        complete(&mut c, "save_settings", Ok(Value::Null));
+        assert_eq!(c.ui.settings["reserveProfiles"], json!([]));
+        assert_eq!(c.ui.command.as_deref(), Some("stop"));
+    }
 
     #[test]
     fn invalid_saved_rules_cannot_replace_or_delete_the_running_profile() {

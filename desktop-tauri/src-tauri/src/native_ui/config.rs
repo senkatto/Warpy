@@ -3,10 +3,12 @@ use base64::{
     Engine,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 pub(super) const ONLY_APPS_EMPTY: &str = "ONLY_APPS_EMPTY";
 pub(super) const ONLY_SITES_EMPTY: &str = "ONLY_SITES_EMPTY";
+pub(super) const MAX_RESERVES: usize = 8;
 
 pub(super) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
@@ -771,26 +773,71 @@ pub(super) fn backup_index(profiles: &[Value], active: usize) -> Option<usize> {
     normalize(candidate).is_ok().then_some(index)
 }
 
+// Never identify a backup by a mutable list position or a subscription display name.
+pub(super) fn reserve_id(profile: &Value) -> String {
+    let identity = json!([text(profile, "subscriptionId"), profile_key(profile)]);
+    URL_SAFE_NO_PAD.encode(Sha256::digest(identity.to_string().as_bytes()))
+}
+
+pub(super) fn valid_reserve(profile: &Value) -> bool {
+    normalize(profile).is_ok_and(|p| {
+        !matches!(text(&p, "protocol"), "vless" | "trojan" | "vmess")
+            || supported_transport(fallback(&p, "transport", "tcp"))
+    })
+}
+
+pub(super) fn reserve_ids(settings: &Value, ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    settings["reserveProfiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| seen.insert(*id) && ids.iter().any(|key| key == id))
+        .take(MAX_RESERVES)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn runtime_indexes(profiles: &[Value], active: usize, settings: &Value) -> Vec<usize> {
+    if active >= profiles.len() {
+        return Vec::new();
+    }
+    let mut indexes = vec![active];
+    indexes.extend(backup_index(profiles, active));
+    if settings["reserveProfiles"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        let ids: Vec<_> = profiles.iter().map(reserve_id).collect();
+        for id in reserve_ids(settings, &ids) {
+            if let Some(i) = ids.iter().position(|k| k == &id) {
+                if !indexes.contains(&i) && valid_reserve(&profiles[i]) {
+                    indexes.push(i);
+                }
+            }
+        }
+    }
+    indexes
+}
+
 pub(super) fn runtime(
     profiles: &[Value],
     active: usize,
     settings: &Value,
     auto: bool,
 ) -> Result<(Value, Vec<usize>), String> {
-    let target = profiles
+    profiles
         .get(active)
         .ok_or("Active VPN profile is out of range")?;
     if !auto {
-        if let Some(backup) = backup_index(profiles, active) {
-            let pair = [target.clone(), profiles[backup].clone()];
-            if let Ok(config) = selectable(&pair, 0, settings) {
-                return Ok((config, vec![active, backup]));
-            }
+        let indexes = runtime_indexes(profiles, active, settings);
+        let queue: Vec<_> = indexes.iter().map(|&i| profiles[i].clone()).collect();
+        let mut config = selectable(&queue, 0, settings)?;
+        if indexes.len() > 1 + usize::from(backup_index(profiles, active).is_some()) {
+            config["warpyFailover"] = true.into();
         }
-        return Ok((
-            selectable(std::slice::from_ref(target), 0, settings)?,
-            vec![active],
-        ));
+        return Ok((config, indexes));
     }
     let mut valid = Vec::new();
     let mut indexes = Vec::new();
@@ -1066,6 +1113,34 @@ mod tests {
         assert_eq!(backup_index(&profiles, 1), Some(2));
         profiles[2] = profiles[0].clone();
         assert_eq!(backup_index(&profiles, 1), None);
+    }
+
+    #[test]
+    fn cross_server_choices_are_bounded_and_do_not_transfer_to_replacements() {
+        let mut profiles = (1..=12).map(|i|json!({
+            "protocol":"vless", "host":format!("s{i}.example"),"port":443,"uuid":"auth","subscriptionId":"trusted"
+        })).collect::<Vec<_>>();
+        let mut ids = profiles.iter().skip(1).map(reserve_id).collect::<Vec<_>>();
+        ids.insert(1, ids[0].clone());
+        let settings = json!({"reserveProfiles":ids});
+        assert_eq!(
+            runtime_indexes(&profiles, 0, &settings),
+            (0..=8).collect::<Vec<_>>()
+        );
+        profiles.truncate(4);
+        profiles.swap(1, 3);
+        assert_eq!(runtime_indexes(&profiles, 0, &settings), [0, 3, 2, 1]);
+        profiles[1]["subscriptionId"] = "stranger".into();
+        profiles[2]["host"] = "other.example".into();
+        profiles[3]["name"] = "new display name".into();
+        assert_eq!(runtime_indexes(&profiles, 0, &settings), [0, 3]);
+        let mut malformed = profiles[3].clone();
+        malformed["transport"] = "unknown".into();
+        assert!(!valid_reserve(&malformed));
+        profiles[3]["uuid"] = "another".into();
+        let (cfg, slots) = runtime(&profiles, 0, &settings, false).unwrap();
+        assert_eq!(slots, [0]);
+        assert!(cfg.get("warpyFailover").is_none());
     }
 
     #[test]

@@ -49,6 +49,11 @@ pub(super) struct Ui {
     pub fields: HashMap<String, Field>,
     pub overlays: HashSet<Overlay>,
     pub tunneling: bool,
+    pub reserves_open: bool,
+    pub reserve_draft: Vec<String>,
+    pub profile_ids: Vec<String>,
+    pub runtime_keys: Vec<String>,
+    pub active_slot: usize,
     pub group: Option<String>,
     pub hover: String,
     pub focus: String,
@@ -97,6 +102,11 @@ impl Ui {
             fields: HashMap::new(),
             overlays: HashSet::new(),
             tunneling: false,
+            reserves_open: false,
+            reserve_draft: Vec::new(),
+            profile_ids: Vec::new(),
+            runtime_keys: Vec::new(),
+            active_slot: 0,
             group: None,
             hover: String::new(),
             focus: String::new(),
@@ -170,6 +180,7 @@ impl Ui {
             .get_mut("running-apps-exclude-system")
             .unwrap()
             .checked = true;
+        ui.settings["reserveProfiles"] = json!([]);
         ui.load_fields();
         ui
     }
@@ -193,7 +204,10 @@ impl Ui {
     }
     pub fn displayed_active(&self) -> usize {
         if self.on_backup && self.connected() {
-            config::backup_index(self.profiles(), self.active()).unwrap_or(self.active())
+            self.runtime_keys
+                .get(self.active_slot)
+                .and_then(|id| self.profile_ids.iter().position(|key| key == id))
+                .unwrap_or(self.active())
         } else {
             self.active()
         }
@@ -218,6 +232,7 @@ impl Ui {
         if overlay == Overlay::Settings {
             self.load_fields();
             self.tunneling = false;
+            self.reserves_open = false;
             self.scroll.insert("settings-main-page".into(), 0.0);
         }
         if overlay == Overlay::Profiles {
@@ -242,6 +257,8 @@ impl Ui {
         self.show(Overlay::Message);
     }
     pub fn load_fields(&mut self) {
+        self.profile_ids = self.profiles().iter().map(config::reserve_id).collect();
+        self.reserve_draft = config::reserve_ids(&self.settings, &self.profile_ids);
         for (key, id) in [
             ("quic", "s-quic"),
             ("lan", "s-lan"),
@@ -274,6 +291,7 @@ impl Ui {
     }
     pub fn draft(&self) -> Value {
         let mut settings = self.settings.clone();
+        settings["reserveProfiles"] = json!(self.reserve_draft);
         for (key, id) in [
             ("quic", "s-quic"),
             ("lan", "s-lan"),
@@ -390,12 +408,14 @@ impl Ui {
             .iter()
             .position(|p| config::profile_key(p) == text(&settings, "preferredProfileKey"))
             .unwrap_or(active.min(profiles.len().saturating_sub(1)));
+        let ids = profiles.iter().map(config::reserve_id).collect::<Vec<_>>();
         settings["preferredProfileKey"] = profiles
             .get(active)
             .map(config::profile_key)
             .unwrap_or_default()
             .into();
         settings["active"] = active.into();
+        settings["reserveProfiles"] = json!(config::reserve_ids(&value, &ids));
         self.settings = settings;
         self.loaded = true;
         self.load_fields();
@@ -403,6 +423,11 @@ impl Ui {
     }
     pub fn service_snapshot(&mut self, snapshot: &Value, now: f64, unix: u64) {
         self.on_backup = snapshot["onBackup"] == true;
+        self.active_slot = if self.on_backup {
+            snapshot["activeSlot"].as_u64().unwrap_or(1) as usize
+        } else {
+            0
+        };
         let status = text(snapshot, "status");
         // After a failed recovery cycle the service still retries the saved config.
         let retry_pending = status == "Error" && snapshot["desiredRunning"] == true;
@@ -421,11 +446,19 @@ impl Ui {
             self.animation_start = now;
             self.connected_at = None;
         }
+        if active && self.runtime_keys.is_empty() {
+            self.runtime_keys =
+                config::runtime_indexes(self.profiles(), self.active(), &self.settings)
+                    .into_iter()
+                    .map(|i| config::reserve_id(&self.profiles()[i]))
+                    .collect();
+        }
         if next == "connected" && self.connected_at.is_none() {
             self.connected_at = Some((now - self.animation_start) / 1000.0);
             self.connected_unix = unix;
         }
         if !active {
+            self.runtime_keys.clear();
             self.connected_at = None;
             self.connected_unix = 0;
             self.last_stats = None;

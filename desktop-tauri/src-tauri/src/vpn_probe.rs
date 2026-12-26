@@ -31,21 +31,41 @@ static TUN_DNS_QUERY_ID: AtomicU16 = AtomicU16::new(1);
 pub(crate) struct TunnelProbe {
     address: String,
     password: String,
+    username: String,
 }
 
+#[cfg(test)]
 pub(crate) fn configure_tunnel_probe(config: &mut Value) -> Result<TunnelProbe, String> {
+    configure_profile_probes(config, &[])
+}
+
+pub(crate) fn configure_profile_probes(
+    config: &mut Value,
+    profiles: &[String],
+) -> Result<TunnelProbe, String> {
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .map_err(|error| error.to_string())?
         .port();
     let password = crate::vpn_selector::random_secret()?;
+    let mut users = vec![json!({"username": "warpy", "password": password})];
+    let mut routes = Vec::new();
+    // Test a specific candidate before committing the live selector. The
+    // normal username still tests the active route, including after a switch.
+    for tag in profiles {
+        users.push(json!({"username": tag, "password": password}));
+        routes.push(json!({
+            "inbound": ["health-proxy-in"], "auth_user": [tag],
+            "action": "route", "outbound": tag
+        }));
+    }
     config
         .get_mut("inbounds")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| "VPN inbounds are missing".to_string())?
         .push(
-            json!({"type": "mixed", "tag": "health-proxy-in", "listen": "127.0.0.1",
-            "listen_port": port, "users": [{"username": "warpy", "password": password}]}),
+            json!({"type": "http", "tag": "health-proxy-in", "listen": "127.0.0.1",
+            "listen_port": port, "users": users}),
         );
     let rules = config
         .get_mut("route")
@@ -53,18 +73,25 @@ pub(crate) fn configure_tunnel_probe(config: &mut Value) -> Result<TunnelProbe, 
         .and_then(Value::as_array_mut)
         .ok_or_else(|| "VPN routing rules are missing".to_string())?;
     // The authenticated probe cannot use the direct fallback or another installed VPN.
-    rules.insert(
-        0,
-        json!({
-            "inbound": ["health-proxy-in"],
-            "action": "route",
-            "outbound": "proxy"
-        }),
-    );
+    routes.push(json!({
+        "inbound": ["health-proxy-in"], "auth_user": ["warpy"],
+        "action": "route", "outbound": "proxy"
+    }));
+    routes.push(json!({"inbound":["health-proxy-in"], "action":"reject"}));
+    rules.splice(0..0, routes);
     Ok(TunnelProbe {
         address: format!("127.0.0.1:{port}"),
         password,
+        username: "warpy".into(),
     })
+}
+
+impl TunnelProbe {
+    pub(crate) fn verify_candidate(&self, outbound: &str) -> bool {
+        let mut candidate = self.clone();
+        candidate.username = outbound.to_owned();
+        verify_tunnel_once(&candidate).is_ok()
+    }
 }
 
 pub(crate) fn verify_tunnel(probe: &TunnelProbe) -> Result<(), String> {
@@ -185,7 +212,7 @@ fn probe_target(probe: &TunnelProbe, server: &str, path: &str) -> Result<(), Str
         )
     })?;
 
-    let username = wide("warpy");
+    let username = wide(&probe.username);
     let password = wide(&probe.password);
     for attempt in 0..2 {
         if unsafe {
@@ -354,7 +381,16 @@ mod tests {
                 config["outbounds"][0] = json!({"type": "socks", "tag": "proxy",
                     "server": "127.0.0.1", "server_port": 9, "connect_timeout": "500ms"});
             }
-            let probe = configure_tunnel_probe(&mut config).unwrap();
+            config["outbounds"].as_array_mut().unwrap().extend([
+                json!({"type":"socks", "tag":"profile-1", "server":"127.0.0.1",
+                    "server_port":9, "connect_timeout":"500ms"}),
+                json!({"type":"direct", "tag":"profile-2"}),
+            ]);
+            let probe = super::configure_profile_probes(
+                &mut config,
+                &["profile-1".into(), "profile-2".into()],
+            )
+            .unwrap();
             let path =
                 std::env::temp_dir().join(format!("warpy-probe-test-{}.json", probe.password));
             fs::write(&path, config.to_string()).unwrap();
@@ -375,6 +411,9 @@ mod tests {
                 }
                 let result = super::verify_tunnel_once(&probe);
                 assert_eq!(result.is_ok(), reachable, "probe result: {result:?}");
+                assert!(!probe.verify_candidate("profile-1"));
+                assert!(probe.verify_candidate("profile-2"));
+                assert!(!probe.verify_candidate("not-in-queue"));
                 if reachable {
                     let mut wrong = probe.clone();
                     wrong.password = "wrong".to_string();
@@ -401,11 +440,38 @@ mod tests {
         let rule = &config["route"]["rules"][0];
         assert_eq!(rule["inbound"], json!(["health-proxy-in"]));
         assert_eq!(rule["outbound"], "proxy");
-        assert_eq!(config["route"]["rules"][2]["outbound"], "direct");
+        assert_eq!(config["route"]["rules"][1]["action"], "reject");
+        assert_eq!(config["route"]["rules"][3]["outbound"], "direct");
         let inbound = &config["inbounds"][0];
         assert_eq!(inbound["listen"], "127.0.0.1");
         assert_eq!(inbound["users"][0]["password"], probe.password);
         assert!(probe.password.len() >= 32);
+    }
+
+    #[test]
+    fn candidate_probes_are_bound_to_their_own_authenticated_routes() {
+        let mut config = json!({"inbounds": [], "route": {"final": "direct", "rules": [
+            {"domain_suffix":["gstatic.com"],"action":"route","outbound":"direct"}
+        ]}});
+        let profiles = [
+            "profile-1".to_string(),
+            "profile-2".to_string(),
+            "profile-3".to_string(),
+        ];
+        let probe = super::configure_profile_probes(&mut config, &profiles).unwrap();
+        let users = config["inbounds"][0]["users"].as_array().unwrap();
+        let rules = &config["route"]["rules"];
+        assert_eq!(users.len(), 4);
+        for (i, profile) in profiles.iter().enumerate() {
+            assert_eq!(users[i + 1]["username"], profile.as_str());
+            assert_eq!(users[i + 1]["password"], probe.password);
+            assert_eq!(rules[i]["auth_user"], json!([profile]));
+            assert_eq!(rules[i]["outbound"], profile.as_str());
+        }
+        assert_eq!(rules[3]["auth_user"], json!([probe.username]));
+        assert_eq!(rules[3]["outbound"], "proxy");
+        assert_eq!(rules[4]["action"], "reject");
+        assert_eq!(rules[5]["outbound"], "direct");
     }
 
     #[test]

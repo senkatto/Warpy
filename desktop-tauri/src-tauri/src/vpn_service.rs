@@ -314,10 +314,12 @@ fn handle_request(
                 .map_err(|_| "Network context is unavailable".to_string())?
                 .clone();
             let competing_vpn = crate::vpn_kill_switch::competing_vpn_active()?;
+            let active_slot = engine.active_slot();
             Ok(json!({
                 "status": engine.status(),
                 "desiredRunning": engine.desired_running(),
-                "onBackup": engine.on_backup(),
+                "onBackup": active_slot != 0,
+                "activeSlot": active_slot,
                 "network": network,
                 "competingVpn": competing_vpn,
             }))

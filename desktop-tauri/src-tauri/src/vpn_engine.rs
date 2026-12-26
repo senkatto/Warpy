@@ -20,7 +20,7 @@ use crate::vpn_kill_switch::{
     COMPETING_VPN_ERROR,
 };
 #[cfg(windows)]
-use crate::vpn_probe::{configure_tunnel_probe, TunnelProbe};
+use crate::vpn_probe::{configure_profile_probes, TunnelProbe};
 #[cfg(windows)]
 use crate::vpn_selector::{
     prepare_config as prepare_selector_config, remove_outbound, update_selected_outbound,
@@ -385,50 +385,82 @@ impl VpnEngine {
     }
 
     #[cfg(windows)]
-    pub(crate) fn on_backup(&self) -> bool {
+    pub(crate) fn active_slot(&self) -> usize {
         self.selector_control
             .lock()
-            .ok()
-            .is_some_and(|control| control.as_ref().is_some_and(SelectorControl::on_backup))
+            .map(|control| control.as_ref().map_or(0, SelectorControl::active_slot))
+            .unwrap_or(0)
     }
 
-    // Called with lifecycle held. Leave desired_config on VLESS so a fresh core
+    // Called with lifecycle held. Leave desired_config on the primary so a fresh core
     // always starts with the user's preference, even after a crash on backup.
     #[cfg(windows)]
     fn try_alternate(&self, healthy: bool) -> Result<bool, String> {
-        let Some(mut control) = self.selector_control.lock().ok().and_then(|c| c.clone()) else {
+        let Some(control) = self.selector_control.lock().ok().and_then(|c| c.clone()) else {
             return Ok(false);
         };
-        let Some(target) = control.alternate().map(str::to_owned) else {
-            return Ok(false);
-        };
-        if healthy && !control.on_backup() {
+        if control.failover_order().is_empty() || healthy && control.active_slot() == 0 {
             return Ok(false);
         }
+        let probe = self
+            .tunnel_probe
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or("VPN probe is not ready")?;
+        self.try_candidates(
+            control,
+            healthy,
+            |tag| probe.verify_candidate(tag),
+            || self.verify_tunnel(true),
+        )
+    }
+
+    #[cfg(windows)]
+    fn try_candidates(
+        &self,
+        mut control: SelectorControl,
+        healthy: bool,
+        probe: impl Fn(&str) -> bool + Sync,
+        validate: impl Fn() -> Result<(), String>,
+    ) -> Result<bool, String> {
         self.ensure_start_not_cancelled()?;
-        let available = control.probe_alternate().is_ok();
-        if healthy
-            && !self
-                .recovery
-                .lock()
-                .map_err(|e| e.to_string())?
-                .primary_ready(available, std::time::Instant::now())
-        {
-            return Ok(false);
-        }
-        if !available {
-            return Ok(false);
-        }
-        self.ensure_start_not_cancelled()?;
-        match control.select_and_validate(&target, |_| self.verify_tunnel(true)) {
-            Ok(()) => {
-                self.set_selector_control(Some(control));
-                self.reset_recovery();
-                Ok(true)
+        // Bound outage detection to one batch of timeouts, even if an entire
+        // server is down. Consume results in priority order, never by latency.
+        let candidates = control.candidates(healthy);
+        std::thread::scope(|scope| {
+            let checks: Vec<_> = candidates
+                .iter()
+                .map(|tag| (tag, scope.spawn(|| probe(tag))))
+                .collect();
+            for (tag, check) in checks {
+                let available = check.join().unwrap_or(false);
+                self.ensure_start_not_cancelled()?;
+                if healthy
+                    && !self
+                        .recovery
+                        .lock()
+                        .map_err(|e| e.to_string())?
+                        .primary_ready(available, std::time::Instant::now())
+                {
+                    return Ok(false);
+                }
+                if !available {
+                    continue;
+                }
+                match control.select_and_validate(tag, |_| validate()) {
+                    Ok(()) => {
+                        self.ensure_start_not_cancelled()?;
+                        self.set_selector_control(Some(control));
+                        self.reset_recovery();
+                        return Ok(true);
+                    }
+                    Err(error) if error.rollback_failed() => return Err(error.to_string()),
+                    Err(_) => continue,
+                }
             }
-            Err(error) if error.rollback_failed() => Err(error.to_string()),
-            Err(_) => Ok(false),
-        }
+            Ok(false)
+        })
     }
 
     pub(crate) fn maintain(&self, paths: &EnginePaths) -> Option<String> {
@@ -551,14 +583,10 @@ impl VpnEngine {
             }
             match self.try_alternate(healthy) {
                 Ok(true) => {
-                    let protocol = if self.on_backup() {
-                        "Hysteria2"
-                    } else {
-                        "VLESS"
-                    };
                     return Some(format!(
-                        "vpn event=switch trigger={trigger} reason={} protocol={protocol}",
-                        if healthy { "primary-restored" } else { cause }
+                        "vpn event=switch trigger={trigger} reason={} slot={}",
+                        if healthy { "primary-restored" } else { cause },
+                        self.active_slot(),
                     ));
                 }
                 Ok(false) if healthy && pending => {
@@ -591,16 +619,6 @@ impl VpnEngine {
     ) -> Result<(), String> {
         self.stop_core()?;
         self.ensure_start_not_cancelled()?;
-        #[cfg(windows)]
-        if let Some(control) = self
-            .selector_control
-            .lock()
-            .map_err(|e| e.to_string())?
-            .as_mut()
-        {
-            control.reset_to_default();
-        }
-
         let mut runtime_config = serde_json::from_str::<serde_json::Value>(config)
             .map_err(|error| format!("Некорректная конфигурация: {error}"))?;
         #[cfg(windows)]
@@ -609,11 +627,18 @@ impl VpnEngine {
                 "Не удалось определить активное физическое подключение к интернету".to_string()
             })?;
             set_default_interface(&mut runtime_config, &interface);
+            let mut selector = self.selector_control.lock().map_err(|e| e.to_string())?;
+            let profiles = if let Some(control) = selector.as_mut() {
+                control.reset_to_default();
+                control.failover_order()
+            } else {
+                &[]
+            };
             *self
                 .tunnel_probe
                 .lock()
                 .map_err(|error| error.to_string())? =
-                Some(configure_tunnel_probe(&mut runtime_config)?);
+                Some(configure_profile_probes(&mut runtime_config, profiles)?);
         }
         let runtime_config =
             serde_json::to_string(&runtime_config).map_err(|error| error.to_string())?;
@@ -787,6 +812,18 @@ impl VpnEngine {
             return Ok(());
         }
 
+        if !control.failover_order().is_empty() {
+            self.cancellable_start_delay(STARTUP_OUTBOUND_PROBE_RETRY_DELAY)?;
+            // Confirm the primary outage on the data path. A selector delay
+            // result alone must not block recovery if TUN traffic is failing.
+            if let Err(error) = self.verify_tunnel(true) {
+                if !self.try_alternate(false)? {
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
+
         let outbound = control.selected().to_string();
         let attempts = if quick_probe {
             2
@@ -806,9 +843,6 @@ impl VpnEngine {
                 }
                 Err(error) => {
                     last_error = error;
-                    if attempt == 1 && self.try_alternate(false)? {
-                        return Ok(());
-                    }
                 }
             }
             if attempt + 1 < attempts {
@@ -1593,6 +1627,98 @@ mod log_tests {
         is_tunnel_interface, is_virtual_interface, last_log_message, set_default_interface,
         EngineState,
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn multi_server_failover_skips_dead_hosts_and_rolls_back_bad_returns() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            time::{Duration, Instant},
+        };
+        let config = serde_json::json!({
+            "warpyFailover":true,
+            "outbounds":[
+                {"tag":"proxy","type":"selector","default":"profile-1","outbounds":["profile-1","profile-2","profile-3","profile-4"]},
+                {"tag":"profile-1","type":"vless","server":"one.example"},
+                {"tag":"profile-2","type":"hysteria2","server":"one.example"},
+                {"tag":"profile-3","type":"vless","server":"two.example"},
+                {"tag":"profile-4","type":"hysteria2","server":"two.example"}
+            ]
+        });
+        let (prepared, control) = super::prepare_selector_config(&config.to_string()).unwrap();
+        let prepared: serde_json::Value = serde_json::from_str(&prepared).unwrap();
+        let listener = TcpListener::bind(
+            prepared["experimental"]["clash_api"]["external_controller"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let mock = std::thread::spawn(move || {
+            for expected in [3, 1, 3, 4, 1] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.ends_with(b"}") {
+                    let n = socket.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                assert!(request.starts_with("PUT /proxies/proxy "));
+                assert!(request.contains(&format!("profile-{expected}")));
+                socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let engine = super::VpnEngine::new();
+        engine.set_selector_control(control);
+        let current = || engine.selector_control.lock().unwrap().clone().unwrap();
+        // Both profiles on host one are down. Profile three outranks four.
+        assert!(engine
+            .try_candidates(
+                current(),
+                false,
+                |tag| matches!(tag, "profile-3" | "profile-4"),
+                || Ok(())
+            )
+            .unwrap());
+        assert_eq!(engine.active_slot(), 2);
+        let recover = |valid: bool| {
+            let now = Instant::now();
+            let mut state = engine.recovery.lock().unwrap();
+            assert!(!state.primary_ready(true, now - Duration::from_secs(40)));
+            assert!(!state.primary_ready(true, now - Duration::from_secs(20)));
+            drop(state);
+            engine
+                .try_candidates(
+                    current(),
+                    true,
+                    |tag| tag == "profile-1",
+                    || {
+                        if valid {
+                            Ok(())
+                        } else {
+                            Err("TUN unavailable".into())
+                        }
+                    },
+                )
+                .unwrap()
+        };
+        assert!(!recover(false));
+        assert_eq!(engine.active_slot(), 2);
+        assert!(engine
+            .try_candidates(current(), false, |tag| tag == "profile-4", || Ok(()))
+            .unwrap());
+        assert_eq!(engine.active_slot(), 3);
+        assert!(recover(true));
+        assert_eq!(engine.active_slot(), 0);
+        mock.join().unwrap();
+    }
 
     #[cfg(windows)]
     #[test]

@@ -18,6 +18,7 @@ const CONTROLLER_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT_MS: u64 = 4_000;
 const PROBE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_URL: &str = "https%3A%2F%2Fspeed.cloudflare.com%2F__down%3Fbytes%3D1024";
+#[cfg(test)]
 const SECONDARY_PROBE_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -28,7 +29,7 @@ pub(crate) struct SelectorControl {
     selector: String,
     outbounds: BTreeSet<String>,
     selected: String,
-    pair: Option<(String, String)>,
+    failover: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,25 +56,49 @@ impl fmt::Display for SelectorSwitchError {
 }
 
 impl SelectorControl {
-    pub(crate) fn on_backup(&self) -> bool {
-        self.pair
-            .as_ref()
-            .is_some_and(|(_, backup)| &self.selected == backup)
+    pub(crate) fn active_slot(&self) -> usize {
+        self.failover
+            .iter()
+            .position(|tag| tag == &self.selected)
+            .unwrap_or(0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn on_backup(&self) -> bool {
+        self.active_slot() != 0
+    }
+
+    pub(crate) fn failover_order(&self) -> &[String] {
+        &self.failover
+    }
+
+    // A working backup should only be interrupted to return to the primary.
+    // During an outage, try every other eligible route in the user's order.
+    pub(crate) fn candidates(&self, healthy: bool) -> Vec<String> {
+        self.failover
+            .iter()
+            .take(if healthy { 1 } else { self.failover.len() })
+            .filter(|tag| *tag != &self.selected)
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn alternate(&self) -> Option<&str> {
-        let (primary, backup) = self.pair.as_ref()?;
-        Some(if self.on_backup() { primary } else { backup })
+        self.failover
+            .iter()
+            .find(|tag| *tag != &self.selected)
+            .map(String::as_str)
     }
 
     pub(crate) fn reset_to_default(&mut self) {
-        if let Some((primary, _)) = &self.pair {
+        if let Some(primary) = self.failover.first() {
             self.selected.clone_from(primary);
         }
     }
 
     pub(crate) fn disable_failover(&mut self) {
-        self.pair = None;
+        self.failover.clear();
     }
 
     pub(crate) fn outbounds(&self) -> Vec<String> {
@@ -122,6 +147,7 @@ impl SelectorControl {
         verify_outbound(self, outbound, PROBE_URL)
     }
 
+    #[cfg(test)]
     pub(crate) fn probe_alternate(&self) -> Result<u64, String> {
         let outbound = self.alternate().ok_or("VPN backup is unavailable")?;
         self.probe_outbound(outbound)
@@ -256,11 +282,7 @@ pub(crate) fn remove_outbound(config: &str, outbound: &str) -> Result<String, St
     Ok(config.to_string())
 }
 
-fn protocol_pair(
-    config: &Value,
-    tags: &BTreeSet<String>,
-    primary: &str,
-) -> Option<(String, String)> {
+fn protocol_pair(config: &Value, tags: &BTreeSet<String>, primary: &str) -> Option<Vec<String>> {
     if tags.len() != 2 {
         return None;
     }
@@ -273,12 +295,52 @@ fn protocol_pair(
         && second["type"] == "hysteria2"
         && !host.is_empty()
         && host.eq_ignore_ascii_case(second["server"].as_str()?))
-    .then(|| (primary.to_owned(), backup.clone()))
+    .then(|| vec![primary.to_owned(), backup.clone()])
+}
+
+// Only the app's explicit, bounded queue enables cross-server recovery.
+// Other selectors (e.g. subscription probes) can contain hundreds of entries.
+fn explicit_failover(
+    config: &Value,
+    selector: &Value,
+    selected: &str,
+) -> Result<Vec<String>, String> {
+    let invalid = "Некорректная очередь резервных профилей";
+    let entries = selector["outbounds"].as_array().ok_or(invalid)?;
+    if !(2..=10).contains(&entries.len()) || entries[0] != selected {
+        return Err(invalid.into());
+    }
+    let mut order = Vec::new();
+    for (index, tag) in entries.iter().enumerate() {
+        let expected = format!("profile-{}", index + 1);
+        let valid = ["outbounds", "endpoints"]
+            .iter()
+            .filter_map(|key| config[*key].as_array())
+            .flatten()
+            .any(|out| {
+                out["tag"] == *tag
+                    && (out["type"] == "wireguard"
+                        || out["server"].as_str().is_some_and(|host| !host.is_empty())
+                            && !matches!(
+                                out["type"].as_str(),
+                                Some("direct" | "block" | "selector" | "urltest")
+                            ))
+            });
+        if tag != &expected || !valid {
+            return Err(invalid.into());
+        }
+        order.push(expected);
+    }
+    Ok(order)
 }
 
 pub(crate) fn prepare_config(config: &str) -> Result<(String, Option<SelectorControl>), String> {
     let mut config: Value = serde_json::from_str(config)
         .map_err(|error| format!("Некорректная конфигурация: {error}"))?;
+    let explicit = config
+        .as_object_mut()
+        .and_then(|root| root.remove("warpyFailover"))
+        .is_some_and(|value| value == true);
     let Some(selector) = config
         .get("outbounds")
         .and_then(Value::as_array)
@@ -289,6 +351,9 @@ pub(crate) fn prepare_config(config: &str) -> Result<(String, Option<SelectorCon
             })
         })
     else {
+        if explicit {
+            return Err("Отсутствует группа резервных профилей".into());
+        }
         return Ok((config.to_string(), None));
     };
 
@@ -317,7 +382,11 @@ pub(crate) fn prepare_config(config: &str) -> Result<(String, Option<SelectorCon
         .port();
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let secret = random_secret()?;
-    let pair = protocol_pair(&config, &outbounds, &selected);
+    let failover = if explicit {
+        explicit_failover(&config, selector, &selected)?
+    } else {
+        protocol_pair(&config, &outbounds, &selected).unwrap_or_default()
+    };
 
     let root = config
         .as_object_mut()
@@ -338,7 +407,7 @@ pub(crate) fn prepare_config(config: &str) -> Result<(String, Option<SelectorCon
     Ok((
         config.to_string(),
         Some(SelectorControl {
-            pair,
+            failover,
             address,
             secret,
             selector: SELECTOR_TAG.to_string(),
@@ -468,6 +537,60 @@ mod tests {
         thread,
     };
 
+    fn multi_server_config(count: usize) -> serde_json::Value {
+        let tags: Vec<_> = (1..=count).map(|i| format!("profile-{i}")).collect();
+        let mut outbounds = vec![serde_json::json!({
+            "type":"selector","tag":"proxy","outbounds":tags,"default":"profile-1"
+        })];
+        for tag in tags {
+            outbounds.push(serde_json::json!({
+                "type":"vless","tag":tag,"server":format!("{tag}.example")
+            }));
+        }
+        serde_json::json!({"outbounds":outbounds,"warpyFailover":true})
+    }
+
+    #[test]
+    fn cross_server_failover_requires_explicit_consent_and_strips_runtime_marker() {
+        let mut config = multi_server_config(3);
+        config.as_object_mut().unwrap().remove("warpyFailover");
+        let (_, plain) = prepare_config(&config.to_string()).unwrap();
+        assert!(plain.unwrap().alternate().is_none());
+        config["warpyFailover"] = true.into();
+        let (prepared, control) = prepare_config(&config.to_string()).unwrap();
+        assert!(!prepared.contains("warpyFailover"));
+        assert_eq!(control.unwrap().alternate(), Some("profile-2"));
+    }
+
+    #[test]
+    fn failover_rejects_duplicate_outbounds_direct_routes_and_oversized_queues() {
+        let mut invalid = multi_server_config(3);
+        invalid["outbounds"][0]["outbounds"][2] = "profile-1".into();
+        assert!(prepare_config(&invalid.to_string()).is_err());
+        let mut invalid = multi_server_config(3);
+        invalid["outbounds"][2]["type"] = "direct".into();
+        assert!(prepare_config(&invalid.to_string()).is_err());
+        assert!(prepare_config(&multi_server_config(11).to_string()).is_err());
+    }
+
+    #[test]
+    fn multi_server_probes_preserve_numeric_order_and_stop_after_manual_override() {
+        let config = multi_server_config(10);
+        let mut control = prepare_config(&config.to_string()).unwrap().1.unwrap();
+        assert!(control.candidates(true).is_empty());
+        assert_eq!(
+            control.candidates(false),
+            (2..=10).map(|i| format!("profile-{i}")).collect::<Vec<_>>()
+        );
+        control.selected = "profile-9".into();
+        assert_eq!(control.candidates(true), ["profile-1"]);
+        assert_eq!(control.active_slot(), 8);
+        control.reset_to_default();
+        assert_eq!(control.selected(), "profile-1");
+        control.disable_failover();
+        assert!(control.candidates(false).is_empty());
+    }
+
     #[test]
     fn injects_private_controller_for_proxy_selector() {
         let config = r#"{
@@ -525,7 +648,7 @@ mod tests {
                 .expect("write selector response");
         });
         let mut control = SelectorControl {
-            pair: None,
+            failover: Vec::new(),
             address,
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -541,7 +664,7 @@ mod tests {
     #[test]
     fn rejects_unknown_outbound_without_contacting_controller() {
         let mut control = SelectorControl {
-            pair: None,
+            failover: Vec::new(),
             address: "127.0.0.1:9".parse().unwrap(),
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -576,7 +699,7 @@ mod tests {
                 .expect("write delay response");
         });
         let mut control = SelectorControl {
-            pair: None,
+            failover: Vec::new(),
             address,
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -624,7 +747,7 @@ mod tests {
             }
         });
         let mut control = SelectorControl {
-            pair: None,
+            failover: Vec::new(),
             address,
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -675,7 +798,7 @@ mod tests {
             }
         });
         let mut control = SelectorControl {
-            pair: None,
+            failover: Vec::new(),
             address,
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),
@@ -771,7 +894,7 @@ mod tests {
     #[test]
     fn runtime_control_rejects_forgetting_selected_outbound() {
         let mut control = SelectorControl {
-            pair: None,
+            failover: Vec::new(),
             address: "127.0.0.1:9".parse().unwrap(),
             secret: "private-secret".to_string(),
             selector: "proxy".to_string(),

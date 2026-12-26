@@ -65,6 +65,17 @@ internal fun physicalNetworkPriority(
 internal fun shouldRetryCommandHandshake(failedAttempts: Int, elapsedMillis: Long): Boolean =
     failedAttempts < MAX_COMMAND_HANDSHAKE_ATTEMPTS && elapsedMillis < COMMAND_HANDSHAKE_TIMEOUT_MS
 
+internal const val WATCHDOG_RECOVERY = "background-watchdog"
+
+internal fun shouldTryCellularRescue(
+    reason: String,
+    stabilityMode: Boolean,
+    enabled: Boolean,
+    observedWifi: UpstreamIdentity,
+    current: UpstreamIdentity?,
+): Boolean = enabled && stabilityMode && reason == WATCHDOG_RECOVERY &&
+    !observedWifi.wifiAtRisk && observedWifi == current
+
 internal fun weakWifiSignal(rssi: Int, wasWeak: Boolean): Boolean = when {
     rssi !in -126..-1 -> wasWeak
     wasWeak -> rssi < -70

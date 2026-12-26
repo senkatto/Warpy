@@ -4,6 +4,8 @@ import com.warpy.app.vpn.COMMAND_HANDSHAKE_RETRY_DELAY_MS
 import com.warpy.app.vpn.MAX_COMMAND_HANDSHAKE_ATTEMPTS
 import com.warpy.app.vpn.NETWORK_CHANGE_DEBOUNCE_MS
 import com.warpy.app.vpn.UpstreamIdentity
+import com.warpy.app.vpn.WATCHDOG_RECOVERY
+import com.warpy.app.vpn.shouldTryCellularRescue
 import com.warpy.app.vpn.hasSameConnection
 import com.warpy.app.vpn.isHandoverCandidatePhysicalNetwork
 import com.warpy.app.vpn.isUsablePhysicalNetwork
@@ -17,6 +19,19 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ConnectionRecoveryPolicyTest {
+    @Test
+    fun `strong wifi rescue only runs on the same connection after an opted in watchdog failure`() {
+        val wifi = UpstreamIdentity(12, "wlan0", isValidated = true)
+        assertTrue(shouldTryCellularRescue(WATCHDOG_RECOVERY, true, true, wifi, wifi))
+        assertFalse(shouldTryCellularRescue(WATCHDOG_RECOVERY, true, false, wifi, wifi))
+        assertFalse(shouldTryCellularRescue(WATCHDOG_RECOVERY, false, true, wifi, wifi))
+        assertFalse(shouldTryCellularRescue("screen-on", true, true, wifi, wifi))
+        assertFalse(shouldTryCellularRescue(WATCHDOG_RECOVERY, true, true, wifi, null))
+        assertFalse(shouldTryCellularRescue(WATCHDOG_RECOVERY, true, true, wifi, wifi.copy(networkHandle = 13)))
+        val weak = wifi.copy(wifiAtRisk = true)
+        assertFalse(shouldTryCellularRescue(WATCHDOG_RECOVERY, true, true, weak, weak))
+    }
+
     @Test
     fun `a gradual fade starts early checks and a small bounce does not end them`() {
         var weak = false

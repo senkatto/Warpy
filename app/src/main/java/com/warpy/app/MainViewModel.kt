@@ -51,7 +51,6 @@ data class MainUiState(
     val diagnostics: Diagnostics = Diagnostics(),
     val commandError: String? = null,
     val pendingImportedProfileIndex: Int? = null,
-    val autoConnectImportedProfileIndex: Int? = null,
     val update: UpdateUiState = UpdateUiState(),
     val profileProbes: Map<Int, ProfileProbeResult> = emptyMap(),
 )
@@ -396,20 +395,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = _state.value
         val merged = mergeImportedProfiles(current.settings.profiles, importedProfiles)
             ?: return Result.failure(IllegalArgumentException("Не удалось разобрать профили из подписки"))
-        val wasRunning = current.connectionActive ||
-            com.warpy.app.vpn.WarpyService.shouldBeRunning(getApplication())
-        val nextSettings = current.settings.copy(
-            profiles = merged.profiles,
-            activeProfileIndex = if (wasRunning) current.settings.activeProfileIndex else merged.importedIndex,
-        )
-        if (!updateSettings(nextSettings, reportFailure = false)) {
+        // Importing never changes the selected profile or starts a connection on its own.
+        if (!updateSettings(current.settings.copy(profiles = merged.profiles), reportFailure = false)) {
             return Result.failure(IllegalStateException("Не удалось сохранить настройки"))
         }
-        _state.value = _state.value.copy(
-            commandError = null,
-            pendingImportedProfileIndex = merged.importedIndex.takeIf { wasRunning },
-            autoConnectImportedProfileIndex = merged.importedIndex.takeUnless { wasRunning },
-        )
+        _state.value = _state.value.copy(commandError = null, pendingImportedProfileIndex = merged.importedIndex)
         regenerateConfig()
         return Result.success(Unit)
     }
@@ -418,7 +408,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.value = _state.value.copy(pendingImportedProfileIndex = null)
     }
 
-    fun connectImportedProfile() {
+    fun connectImportedProfile(requestStart: () -> Unit) {
         val index = _state.value.pendingImportedProfileIndex ?: return
         val settings = _state.value.settings
         if (index !in settings.profiles.indices) {
@@ -426,13 +416,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         dismissImportedProfilePrompt()
-        if (!saveProfileChange(settings.copy(activeProfileIndex = index))) return
+        val running = com.warpy.app.vpn.WarpyService.shouldBeRunning(getApplication())
+        if (running && index == settings.activeProfileIndex && settings.runtimeProfileIndex(_state.value.diagnostics) == index) return
+        if (!saveProfileChange(settings.copy(activeProfileIndex = index), serviceShouldRun = running)) return
         regenerateConfig()
-        restartActiveRuntimeNow()
-    }
-
-    fun consumeAutoConnectImportedProfile() {
-        _state.value = _state.value.copy(autoConnectImportedProfileIndex = null)
+        if (running) restartActiveRuntimeNow() else requestStart()
     }
 
     fun deleteProfile(index: Int) {
@@ -504,6 +492,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!updateSettings(_state.value.settings.copy(stabilityModeEnabled = enabled))) return
         regenerateConfig()
         scheduleActiveRuntimeRestart()
+    }
+
+    fun setCellularRescueEnabled(enabled: Boolean) {
+        updateSettings(_state.value.settings.copy(cellularRescueEnabled = enabled))
     }
 
     fun setAutoStartOnBoot(enabled: Boolean) {
@@ -586,6 +578,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             diagnostics = _state.value.diagnostics.copy(
                 status = VpnStatus.Connecting,
                 message = message,
+                speedText = "—",
+                pingText = "—",
                 connectedAtMillis = 0L,
                 uptimeText = "",
             ),
@@ -606,8 +600,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: SystemClock.elapsedRealtime()
         val settings = store.load()
         applySettingsSnapshot(settings)
-        if (connectedAt != current.connectedAtMillis || current.runtimeProfileIndex != runtimeProfileIndex.takeIf { it >= 0 }) {
+        val runtimeIndex = runtimeProfileIndex.takeIf { it in settings.profiles.indices }
+        val changed = connectedAt != current.connectedAtMillis || current.runtimeProfileIndex != runtimeIndex
+        if (changed) {
             cancelSpeedTest()
+            lastPingAt = 0L
         }
         _state.value = _state.value.copy(
             settings = settings,
@@ -615,7 +612,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 status = VpnStatus.Connected,
                 message = message,
                 connectedAtMillis = connectedAt,
-                runtimeProfileIndex = runtimeProfileIndex.takeIf { it in settings.profiles.indices },
+                runtimeProfileIndex = runtimeIndex,
+                speedText = if (changed) "—" else current.speedText,
+                pingText = if (changed) "—" else current.pingText,
             ),
             vpnStartPending = false,
             commandError = null,
@@ -782,12 +781,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         speedTestJob = null
         val current = _state.value
         if (current.diagnostics.speedTest.running) {
-            setSpeedTest(
-                SpeedTestState(
-                    running = false,
-                    stage = "Отменено",
-                )
-            )
+            setSpeedTest(current.diagnostics.speedTest.cancelled())
         }
     }
 
@@ -833,6 +827,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.value = _state.value.copy(
             settings = settings,
             profileProbes = if (profilesChanged) emptyMap() else _state.value.profileProbes,
+            pendingImportedProfileIndex = _state.value.pendingImportedProfileIndex.takeUnless { profilesChanged },
         )
     }
 

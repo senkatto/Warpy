@@ -22,6 +22,39 @@ class SpeedMeasurementTest {
     private val client = OkHttpClient.Builder().followRedirects(false).build()
 
     @Test
+    fun `latency uses the median and keeps valid samples`() {
+        assertEquals(55L, medianPing(listOf(55, 2, 1900)))
+        assertEquals(60L, medianPing(listOf(80, 40)))
+        assertEquals(30L, medianPing(listOf(30)))
+        assertEquals(null, medianPing(emptyList()))
+    }
+
+    @Test
+    fun `interruption keeps completed measurements`() {
+        val result = SpeedTestState(running = true, pingText = "55", downloadText = "23", liveMbps = 1f).cancelled()
+        assertTrue(result.hasResults)
+        assertEquals("55", result.pingText)
+        assertEquals("23", result.downloadText)
+        assertEquals("—", result.uploadText)
+        assertEquals(0f, result.liveMbps)
+    }
+
+    @Test
+    fun `a captive page is not a successful download`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setHeader("Content-Type", "text/html").setBody("<html>sign in</html>"))
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val urls = listOf(server.url("/").toString())
+            withTimeout(2_000) {
+                assertFailsWith<IOException> {
+                    measureTransfer(client, false, urls, streams = 1, durationMillis = 350) {}
+                }
+            }
+        }
+        Unit
+    }
+
+    @Test
     fun `one bad ping does not invalidate a good sample`() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(503))

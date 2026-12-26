@@ -78,6 +78,7 @@ data class AppSettings(
     val blockQuic: Boolean = false,
     val bypassLan: Boolean = true,
     val stabilityModeEnabled: Boolean = true,
+    val cellularRescueEnabled: Boolean = false,
     val autoStartOnBoot: Boolean = true,
     val language: AppLanguage = AppLanguage.English,
     val mtu: Int = 1400,

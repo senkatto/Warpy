@@ -17,7 +17,7 @@ internal interface NetworkObserver {
     fun start()
     fun stop()
     fun currentState(): PhysicalNetworkState? = null
-    fun reportWifiFailure(observed: UpstreamIdentity) = Unit
+    fun reportWifiFailure(observed: UpstreamIdentity, confirmedOutage: Boolean = false) = Unit
 }
 
 internal data class PhysicalNetworkState(
@@ -42,6 +42,7 @@ internal class DefaultNetworkMonitor(
     private var started = false
     private val handler = Handler(Looper.getMainLooper())
     private var requestedForWifi: Network? = null
+    private var holdingForOutage = false
     private var cellularRequest: ConnectivityManager.NetworkCallback? = null
     private val expireFallback = Runnable {
         // Expiring the cellular request does not mean that Wi-Fi has recovered.
@@ -123,7 +124,7 @@ internal class DefaultNetworkMonitor(
                 val atRisk = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                     (candidate.weakSignal || candidate.losing ||
                         !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
-                if (!atRisk) {
+                if (!atRisk && !(holdingForOutage && requestedForWifi == network)) {
                     candidate.probeFailed = false
                     if (requestedForWifi == network) releaseCellularRequest()
                 }
@@ -163,10 +164,13 @@ internal class DefaultNetworkMonitor(
     // Observing cellular networks does not bring up a dormant data connection.
     // Request one briefly, only after the actual VPN path on fading Wi-Fi failed.
     @Synchronized
-    override fun reportWifiFailure(observed: UpstreamIdentity) {
+    override fun reportWifiFailure(observed: UpstreamIdentity, confirmedOutage: Boolean) {
         val state = activeState ?: return
-        if (!started || !state.wifiAtRisk || state.toIdentity() != observed || requestedForWifi == state.network) return
+        if (!started || state.toIdentity() != observed || requestedForWifi == state.network) return
+        if (!state.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return
+        if (!state.wifiAtRisk && !confirmedOutage) return
         releaseCellularRequest()
+        holdingForOutage = !state.wifiAtRisk
         candidates[state.network]?.probeFailed = true
         requestedForWifi = state.network
         val request = NetworkRequest.Builder()
@@ -179,7 +183,7 @@ internal class DefaultNetworkMonitor(
             connectivity.requestNetwork(request, lease, handler)
             cellularRequest = lease
         }.onFailure { Log.w(TAG, "Mobile fallback unavailable", it) }
-        handler.postDelayed(expireFallback, 60_000L)
+        handler.postDelayed(expireFallback, if (holdingForOutage) 120_000L else 60_000L)
         Log.i(TAG, "Checking cellular fallback after Wi-Fi tunnel failure")
         publishBestNetwork()
     }
@@ -187,6 +191,7 @@ internal class DefaultNetworkMonitor(
     private fun releaseCellularRequest() {
         handler.removeCallbacks(expireFallback)
         requestedForWifi = null
+        holdingForOutage = false
         cellularRequest?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
         cellularRequest = null
     }

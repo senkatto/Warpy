@@ -190,6 +190,7 @@ class SettingsStore internal constructor(
             blockQuic = if (blockQuicConfigured) prefs.getBoolean("blockQuic", false) else false,
             bypassLan = prefs.getBoolean("bypassLan", true),
             stabilityModeEnabled = prefs.getBoolean("stabilityModeEnabled", true),
+            cellularRescueEnabled = cellularRescueEnabled(),
             autoStartOnBoot = prefs.getBoolean("autoStartOnBoot", true),
             language = loadLanguage(),
             mtu = prefs.getInt("mtu", 1400).let { if (it == 0) 0 else it.coerceIn(1280, 1500) },
@@ -204,6 +205,8 @@ class SettingsStore internal constructor(
         )
     }
 
+    internal fun cellularRescueEnabled() = prefs.getBoolean("cellularRescueEnabled", false)
+
     fun save(settings: AppSettings): Boolean = synchronized(settingsLock) {
         if (!writeProfiles(settings.profiles)) return false
 
@@ -215,6 +218,7 @@ class SettingsStore internal constructor(
             putBoolean("blockQuic", settings.blockQuic)
             putBoolean("bypassLan", settings.bypassLan)
             putBoolean("stabilityModeEnabled", settings.stabilityModeEnabled)
+            putBoolean("cellularRescueEnabled", settings.cellularRescueEnabled)
             putBoolean("autoStartOnBoot", settings.autoStartOnBoot)
             putString("language", settings.language.name)
             putInt("mtu", if (settings.mtu == 0) 0 else settings.mtu.coerceIn(1280, 1500))

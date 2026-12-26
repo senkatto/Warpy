@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
@@ -20,6 +21,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.service.quicksettings.TileService
@@ -93,6 +95,7 @@ import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.WifiTethering
@@ -178,6 +181,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -204,9 +208,12 @@ import com.warpy.app.updates.UpdateUiState
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
+import com.google.zxing.EncodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.ResultPoint
+import com.google.zxing.WriterException
+import com.google.zxing.common.BitMatrix
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.journeyapps.barcodescanner.BarcodeCallback
@@ -219,6 +226,7 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetAddress
@@ -316,9 +324,7 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
     var borderGlowArmed by remember { mutableStateOf(false) }
     var borderGlowEventId by remember { mutableStateOf(0) }
     var consumedBorderGlowEventId by remember { mutableStateOf(0) }
-    val displayedProfileIndex = state.diagnostics.runtimeProfileIndex
-        ?.takeIf { state.diagnostics.status == VpnStatus.Connected }
-        ?: state.settings.activeProfileIndex
+    val displayedProfileIndex = state.settings.runtimeProfileIndex(state.diagnostics) ?: state.settings.activeProfileIndex
     val displayedProfile = state.settings.profiles.getOrNull(displayedProfileIndex)
     val hasSecondarySurface = deleteProfileIndex != null ||
         shareProfile != null ||
@@ -495,19 +501,13 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
         }
     }
 
-    LaunchedEffect(state.autoConnectImportedProfileIndex) {
-        if (state.autoConnectImportedProfileIndex != null) {
-            viewModel.consumeAutoConnectImportedProfile()
-            requestVpnStart()
-        }
-    }
-
     CompositionLocalProvider(LocalWarpyLanguage provides effectiveLanguage) {
     Box(modifier = Modifier.fillMaxSize()) {
     if (showStatusPage) {
         StatusPage(
             settings = state.settings,
             diagnostics = state.diagnostics,
+            measureConnected = viewModel::measureConnectedProfile,
             onBack = { showStatusPage = false },
         )
     } else if (showAppTunneling) {
@@ -533,6 +533,7 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
             blockQuic = state.settings.blockQuic,
             bypassLan = state.settings.bypassLan,
             stabilityModeEnabled = state.settings.stabilityModeEnabled,
+            cellularRescueEnabled = state.settings.cellularRescueEnabled,
             autoStartOnBoot = state.settings.autoStartOnBoot,
             language = state.settings.language,
             resolvedLanguage = effectiveLanguage,
@@ -542,6 +543,7 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
             onBlockQuic = viewModel::setBlockQuic,
             onBypassLan = viewModel::setBypassLan,
             onStabilityMode = viewModel::setStabilityModeEnabled,
+            onCellularRescue = viewModel::setCellularRescueEnabled,
             onAutoStartOnBoot = viewModel::setAutoStartOnBoot,
             onLanguage = viewModel::setLanguage,
             onMtu = { mtu ->
@@ -688,13 +690,13 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
                 title = { Text("Подключиться к новому профилю?") },
                 text = { Text(profile.displayName()) },
                 confirmButton = {
-                    TextButton(onClick = viewModel::connectImportedProfile) {
+                    TextButton(onClick = { viewModel.connectImportedProfile(requestVpnStart) }) {
                         Text("Подключиться")
                     }
                 },
                 dismissButton = {
                     TextButton(onClick = viewModel::dismissImportedProfilePrompt) {
-                        Text("Оставить текущий")
+                        Text("Только добавить")
                     }
                 },
             )
@@ -1687,19 +1689,6 @@ private fun pseudoRandom(index: Int, salt: Int): Float {
     return (value % 1000) / 1000f
 }
 
-private fun Protocol.label(): String = when (this) {
-    Protocol.Vless -> "VLESS"
-    Protocol.Hysteria2 -> "Hysteria2"
-    Protocol.Trojan -> "Trojan"
-    Protocol.Vmess -> "VMess"
-    Protocol.Shadowsocks -> "Shadowsocks"
-    Protocol.Socks -> "SOCKS"
-    Protocol.WireGuard -> "WireGuard"
-    Protocol.Tuic -> "TUIC"
-    Protocol.Hysteria -> "Hysteria"
-    Protocol.Naive -> "Naive"
-}
-
 @Composable
 private fun ProtocolChip(protocol: Protocol, active: Boolean = false) {
     Surface(
@@ -2332,6 +2321,19 @@ private fun ProfileRow(
 
 private val ProfileListRowMinHeight = 70.dp
 
+private fun Context.copySensitiveText(label: String, text: String) {
+    val clip = ClipData.newPlainText(label, text)
+    clip.description.extras = PersistableBundle().apply {
+        val sensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ClipDescription.EXTRA_IS_SENSITIVE
+        } else {
+            "android.content.extra.IS_SENSITIVE"
+        }
+        putBoolean(sensitive, true)
+    }
+    getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+}
+
 @Composable
 private fun ShareProfileDialog(profile: VpnProfile, onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -2339,7 +2341,7 @@ private fun ShareProfileDialog(profile: VpnProfile, onDismiss: () -> Unit) {
     val link = linkResult.getOrNull()
     var showQr by remember { mutableStateOf(false) }
     val qrBitmap = remember(link, showQr) {
-        if (showQr && link != null) createQrBitmap(link, 720) else null
+        if (showQr && link != null) profileQrMatrix(link, 720)?.let(::createQrBitmap) else null
     }
 
     AlertDialog(
@@ -2369,13 +2371,17 @@ private fun ShareProfileDialog(profile: VpnProfile, onDismiss: () -> Unit) {
                         )
                     }
                 } else {
+                    if (showQr) {
+                        Text("Ссылка не помещается в QR-код. Скопируйте её в буфер.", color = MaterialTheme.colorScheme.error)
+                    }
                     AddMethodButton(Icons.Default.ContentPaste, "Скопировать в буфер") {
-                        val clipboard = context.getSystemService(ClipboardManager::class.java)
-                        clipboard.setPrimaryClip(ClipData.newPlainText("Warpy profile", link))
+                        context.copySensitiveText("Warpy profile", link)
                         onDismiss()
                     }
-                    AddMethodButton(Icons.Default.QrCodeScanner, "Показать QR") {
-                        showQr = true
+                    if (!showQr) {
+                        AddMethodButton(Icons.Default.QrCodeScanner, "Показать QR") {
+                            showQr = true
+                        }
                     }
                 }
             }
@@ -2612,23 +2618,37 @@ private fun QrScannerScreen(
 private fun StatusPage(
     settings: AppSettings,
     diagnostics: Diagnostics,
+    measureConnected: suspend () -> ProfileProbeResult,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val profile = settings.profile
-    val statusEvents = remember { WarpyService.statusEvents(context) }
-    var checkResult by remember(
-        settings.profile,
-        settings.mtu,
-        settings.appTunnelMode,
-        settings.tunneledApps,
-        settings.siteTunnelMode,
-        settings.tunneledSites,
-    ) {
-        mutableStateOf("")
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val runtimeIndex = settings.runtimeProfileIndex(diagnostics)
+    val runtime = runtimeIndex?.let { settings.profiles[it] }
+    val profile = if (diagnostics.status == VpnStatus.Connected) runtime else settings.profile
+    var statusEvents by remember { mutableStateOf(emptyList<String>()) }
+    var lastVerifiedAt by remember(runtimeIndex, diagnostics.connectedAtMillis) { mutableStateOf(0L) }
+    LaunchedEffect(lifecycle, context, runtimeIndex, diagnostics.connectedAtMillis) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                statusEvents = WarpyService.statusEvents(context)
+                lastVerifiedAt = if (runtimeIndex == null) 0L else WarpyService.lastVerifiedAt()
+                delay(2_000)
+            }
+        }
     }
-    var checkingProfile by remember { mutableStateOf(false) }
+    var checkResult by remember(settings, diagnostics.status, runtimeIndex, diagnostics.connectedAtMillis) { mutableStateOf("") }
+    var checkingProfile by remember(settings, diagnostics.status, runtimeIndex, diagnostics.connectedAtMillis) { mutableStateOf(false) }
+    LaunchedEffect(checkingProfile, settings, diagnostics.status, runtimeIndex, diagnostics.connectedAtMillis) {
+        if (!checkingProfile) return@LaunchedEffect
+        checkResult = if (diagnostics.status == VpnStatus.Connected) {
+            val latency = measureConnected().delayMillis
+            if (latency != null) "Туннель отвечает за $latency мс" else "Не удалось подтвердить связь через туннель"
+        } else {
+            withContext(Dispatchers.IO) { checkProfile(settings) }
+        }
+        checkingProfile = false
+    }
     Scaffold { padding ->
         Column(
             modifier = Modifier
@@ -2656,11 +2676,17 @@ private fun StatusPage(
             ) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     StatusRow("Статус", diagnostics.message)
-                    StatusRow("Профиль", profile?.displayName().orEmpty().ifBlank { "Нет профиля" })
+                    StatusRow("Выбранный профиль", settings.profile?.displayName().orEmpty().ifBlank { "Нет профиля" })
+                    if (diagnostics.status == VpnStatus.Connected) {
+                        StatusRow("Активный профиль", runtime?.displayName() ?: "—")
+                    }
                     StatusRow("Протокол", profile?.protocol?.label() ?: "—")
                     StatusRow("Сервер", profile?.let { "${it.server}:${it.port}" } ?: "—")
                     StatusRow("Скорость", diagnostics.speedText)
                     StatusRow("Пинг", diagnostics.pingText)
+                    if (lastVerifiedAt > 0) {
+                        StatusRow("Связь подтверждена", formatStatusTime(lastVerifiedAt))
+                    }
                     StatusRow("MTU", settings.mtu.takeIf { it > 0 }?.toString() ?: "Авто")
                     StatusRow(
                         "Приложения",
@@ -2685,12 +2711,8 @@ private fun StatusPage(
                 onClick = {
                     checkingProfile = true
                     checkResult = "Проверяем профиль..."
-                    scope.launch {
-                        checkResult = withContext(Dispatchers.IO) { checkProfile(settings) }
-                        checkingProfile = false
-                    }
                 },
-                enabled = !checkingProfile,
+                enabled = !checkingProfile && diagnostics.status != VpnStatus.Connecting && profile != null,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(if (checkingProfile) "Проверка..." else "Проверить профиль")
@@ -2698,9 +2720,7 @@ private fun StatusPage(
 
             OutlinedButton(
                 onClick = {
-                    val report = diagnosticReport(settings, diagnostics)
-                    val clipboard = context.getSystemService(ClipboardManager::class.java)
-                    clipboard?.setPrimaryClip(ClipData.newPlainText("Warpy diagnostics", report))
+                    context.copySensitiveText("Warpy diagnostics", diagnosticReport(settings, diagnostics, lastVerifiedAt, statusEvents))
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -2717,7 +2737,7 @@ private fun StatusPage(
                     Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Последние события", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                         val language = LocalWarpyLanguage.current
-                        statusEvents.takeLast(6).asReversed().forEach { event ->
+                        statusEvents.asReversed().forEach { event ->
                             Text(
                                 formatStatusEvent(event, language),
                                 style = MaterialTheme.typography.bodySmall,
@@ -2753,13 +2773,13 @@ private fun StatusRow(label: String, value: String) {
     }
 }
 
+private fun formatStatusTime(time: Long): String =
+    java.text.SimpleDateFormat("dd.MM HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(time))
+
 private fun formatStatusEvent(event: String, language: AppLanguage): String {
     val parts = event.split('|', limit = 3)
-    if (parts.size < 3) return event
-    val time = runCatching {
-        java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
-            .format(java.util.Date(parts[0].toLong()))
-    }.getOrDefault("")
+    if (parts.size < 3) return ""
+    val time = parts[0].toLongOrNull()?.let(::formatStatusTime).orEmpty()
     val status = when (parts[1]) {
         WarpyService.STATUS_CONNECTING -> "Подключение"
         WarpyService.STATUS_CONNECTED -> "Подключено"
@@ -2769,40 +2789,6 @@ private fun formatStatusEvent(event: String, language: AppLanguage): String {
     }
     return "$time  ${WarpyLocalization.text(status, language)}: " +
         WarpyLocalization.text(parts[2], language)
-}
-
-private fun diagnosticReport(settings: AppSettings, diagnostics: Diagnostics): String {
-    val profile = settings.profile
-    val redactServer = { srv: String ->
-        if (srv.isBlank()) ""
-        else {
-            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(srv.toByteArray(Charsets.UTF_8))
-            "sha256-" + digest.take(4).joinToString("") { "%02x".format(it) } + "..."
-        }
-    }
-    val redactName = { name: String ->
-        if (name.isBlank()) ""
-        else name.take(2) + "***"
-    }
-    return buildString {
-        appendLine("Warpy diagnostics")
-        appendLine("status=${diagnostics.status}")
-        appendLine("message=${diagnostics.message}")
-        appendLine("profile=${profile?.let { redactName(it.name) }.orEmpty()}")
-        appendLine("protocol=${profile?.protocol?.label().orEmpty()}")
-        appendLine("server=${profile?.let { redactServer(it.server) }.orEmpty()}:${profile?.port ?: 0}")
-        appendLine("speed=${diagnostics.speedText}")
-        appendLine("ping=${diagnostics.pingText}")
-        appendLine("uptime=${diagnostics.uptimeText}")
-        appendLine("mtu=${settings.mtu.takeIf { it > 0 } ?: "auto"}")
-        appendLine("stability=${settings.stabilityModeEnabled}")
-        appendLine("autoStartOnBoot=${settings.autoStartOnBoot}")
-        appendLine("adBlock=${settings.adBlockEnabled}")
-        appendLine("blockQuic=${settings.blockQuic}")
-        appendLine("bypassLan=${settings.bypassLan}")
-        appendLine("appTunnel=${settings.appTunnelMode} selected=${settings.tunneledApps.size}")
-        appendLine("siteTunnel=${settings.siteTunnelMode} selected=${settings.tunneledSites.size}")
-    }
 }
 
 private fun checkProfile(settings: AppSettings): String {
@@ -2860,6 +2846,7 @@ private fun SettingsPage(
     blockQuic: Boolean,
     bypassLan: Boolean,
     stabilityModeEnabled: Boolean,
+    cellularRescueEnabled: Boolean,
     autoStartOnBoot: Boolean,
     language: AppLanguage,
     resolvedLanguage: AppLanguage,
@@ -2869,6 +2856,7 @@ private fun SettingsPage(
     onBlockQuic: (Boolean) -> Unit,
     onBypassLan: (Boolean) -> Unit,
     onStabilityMode: (Boolean) -> Unit,
+    onCellularRescue: (Boolean) -> Unit,
     onAutoStartOnBoot: (Boolean) -> Unit,
     onLanguage: (AppLanguage) -> Unit,
     onMtu: (Int) -> Unit,
@@ -2925,6 +2913,16 @@ private fun SettingsPage(
                         onStabilityMode,
                         Icons.Default.WifiTethering,
                     )
+                    if (stabilityModeEnabled) {
+                        SettingsItemDivider()
+                        SettingSwitch(
+                            "Мобильный резерв при сбое Wi-Fi",
+                            "Разрешить расход мобильного трафика, если VPN не отвечает даже при сильном сигнале Wi-Fi.",
+                            cellularRescueEnabled,
+                            onCellularRescue,
+                            Icons.Default.SignalCellularAlt,
+                        )
+                    }
                     SettingsItemDivider()
                     SettingSwitch(
                         "Запуск вместе с телефоном",
@@ -3685,8 +3683,16 @@ private fun decodeQrFromImage(context: Context, uri: Uri): String? = runCatching
     }
 }.getOrNull()
 
-private fun createQrBitmap(value: String, size: Int): Bitmap {
-    val matrix = QRCodeWriter().encode(value, BarcodeFormat.QR_CODE, size, size)
+internal fun profileQrMatrix(value: String, size: Int): BitMatrix? = try {
+    QRCodeWriter().encode(value, BarcodeFormat.QR_CODE, size, size, mapOf(EncodeHintType.CHARACTER_SET to "UTF-8"))
+} catch (_: WriterException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}
+
+private fun createQrBitmap(matrix: BitMatrix): Bitmap {
+    val size = matrix.width
     val pixels = IntArray(size * size)
     for (y in 0 until size) {
         for (x in 0 until size) {

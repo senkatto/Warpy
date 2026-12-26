@@ -94,11 +94,11 @@ class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
             probeNetwork = upstream
             setupCore()
             val port = ServerSocket().use { socket ->
-                socket.bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                socket.bind(InetSocketAddress("127.0.0.1", 0))
                 socket.localPort
             }
-            val secret = UUID.randomUUID().toString()
-            val config = SingBoxConfigBuilder.buildProbe(settings, port, secret, indices)
+            val proxy = LocalProxyConfig(port, UUID.randomUUID().toString(), UUID.randomUUID().toString())
+            val config = SingBoxConfigBuilder.buildProbe(settings, proxy, indices)
             Libbox.checkConfig(config)
             val commandServer = CommandServer(this, this)
             server = commandServer
@@ -110,7 +110,7 @@ class ProfileProbeService : Service(), PlatformInterface, CommandServerHandler {
                 indices.map { index ->
                     async {
                         semaphore.withPermit {
-                            val result = runCatching { ProfileLatencyProbe.measure(port, secret, index) }
+                            val result = runCatching { ProfileLatencyProbe.measure(proxy, index) }
                                 .onFailure { if (it is CancellationException) throw it }
                                 .onFailure { Log.w(TAG, "profile probe failed index=$index", it) }
                             publish(requestId, index, result.getOrNull())

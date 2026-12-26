@@ -155,6 +155,11 @@ class SingBoxConfigBuilderTest {
         val user = proxy.getJSONArray("users").getJSONObject(0)
 
         assertEquals("127.0.0.1", proxy.getString("listen"))
+        assertEquals("http", proxy.getString("type"))
+        val rules = root.getJSONObject("route").getJSONArray("rules")
+        assertEquals("session-user", rules.getJSONObject(0).getJSONArray("auth_user").getString(0))
+        assertEquals("health-proxy-in", rules.getJSONObject(1).getJSONArray("inbound").getString(0))
+        assertEquals("block", rules.getJSONObject(1).getString("outbound"))
         assertEquals(45678, proxy.getInt("listen_port"))
         assertEquals("session-user", user.getString("username"))
         assertEquals("session-password", user.getString("password"))

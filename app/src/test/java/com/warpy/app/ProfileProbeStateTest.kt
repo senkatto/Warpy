@@ -4,6 +4,7 @@ import com.warpy.app.model.AppSettings
 import com.warpy.app.model.Protocol
 import com.warpy.app.model.VpnProfile
 import com.warpy.app.vpn.SingBoxConfigBuilder
+import com.warpy.app.vpn.LocalProxyConfig
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -36,10 +37,20 @@ class ProfileProbeStateTest {
         val profile = VpnProfile(name = "test", protocol = Protocol.Vless, server = "192.0.2.1", port = 443)
         val root = JSONObject(SingBoxConfigBuilder.buildProbe(
             AppSettings(profiles = listOf(profile, profile.copy(server = "192.0.2.2"))),
-            10080, "test-secret", listOf(1),
+            LocalProxyConfig(10080, "session", "test-secret"), listOf(1),
         ))
         assertTrue(root.getJSONObject("route").getBoolean("auto_detect_interface"))
-        assertFalse(root.has("inbounds"))
+        assertFalse(root.has("experimental"))
+        val inbound = root.getJSONArray("inbounds").getJSONObject(0)
+        assertEquals("http", inbound.getString("type"))
+        assertEquals("127.0.0.1", inbound.getString("listen"))
+        assertEquals(1, inbound.getJSONArray("users").length())
+        val route = root.getJSONObject("route")
+        val rules = route.getJSONArray("rules")
+        assertEquals("session-profile_1", rules.getJSONObject(0).getJSONArray("auth_user").getString(0))
+        assertEquals("profile_1", rules.getJSONObject(0).getString("outbound"))
+        assertEquals("block", rules.getJSONObject(1).getString("outbound"))
+        assertEquals("block", route.getString("final"))
         assertEquals("profile_1", root.getJSONArray("outbounds").getJSONObject(0).getString("tag"))
         assertFalse(root.toString().contains("profile_0"))
     }

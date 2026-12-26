@@ -17,6 +17,15 @@ import okhttp3.RequestBody.Companion.toRequestBody
 internal val SpeedTestState.hasResults: Boolean
     get() = !running && (downloadText != "—" || uploadText != "—" || pingText != "—")
 
+internal fun SpeedTestState.cancelled(): SpeedTestState =
+    copy(running = false, stage = "Отменено", liveMbps = 0f, errorText = "Отменено")
+
+internal fun medianPing(samples: List<Long>): Long? {
+    if (samples.isEmpty()) return null
+    val sorted = samples.sorted()
+    return (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2
+}
+
 internal suspend fun measureHttpPing(
     client: OkHttpClient,
     urls: List<String> = listOf(
@@ -26,19 +35,19 @@ internal suspend fun measureHttpPing(
     ),
 ): Long? {
     val probe = client.newBuilder().callTimeout(2, TimeUnit.SECONDS).build()
-    var best: Long? = null
+    val samples = mutableListOf<Long>()
     for (url in urls) {
         val start = System.nanoTime()
         try {
             if (probe.newCall(Request.Builder().url(url).build()).awaitStatusCode() == 204) {
                 val elapsed = (System.nanoTime() - start) / 1_000_000L
-                best = minOf(best ?: elapsed, elapsed)
+                samples += elapsed
             }
         } catch (_: IOException) {
             // Ping and transfer servers can fail independently.
         }
     }
-    return best
+    return medianPing(samples)
 }
 
 private val downloadUrls = listOf(
@@ -83,6 +92,7 @@ internal suspend fun measureTransfer(
                     } else {
                         client.newCall(request.build()).awaitStatusCode { response ->
                             if (!response.isSuccessful) throw IOException("Download rejected")
+                            if (response.body?.contentType()?.subtype == "html") throw IOException("Unexpected login page")
                             val input = response.body?.byteStream() ?: throw IOException("No body")
                             var received = false
                             while (isActive && System.nanoTime() < deadline) {

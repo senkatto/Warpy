@@ -101,13 +101,16 @@ class WarpyUiSmokeTest {
         assertNotNull("Clipboard import action is missing", paste)
         paste.click()
 
-        requiredDescription(OPEN_PROFILES)
+        val addOnly = device.wait(Until.findObject(By.text("Только добавить")), UI_TIMEOUT_MS)
+        assertNotNull("Import must not initiate an unconfirmed connection", addOnly)
         if (expectedName.isNotBlank()) {
             assertNotNull(
-                "Imported profile was not selected",
+                "The import prompt did not show the intended profile",
                 device.wait(Until.findObject(By.text(expectedName)), UI_TIMEOUT_MS),
             )
         }
+        addOnly.click()
+        requiredDescription(OPEN_PROFILES)
     }
 
     private fun launchWarpy() {

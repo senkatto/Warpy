@@ -1,77 +1,65 @@
 package com.warpy.app
 
+import com.warpy.app.vpn.LocalProxyConfig
 import com.warpy.app.vpn.ProfileLatencyProbe
+import com.warpy.app.vpn.session.TunnelValidationResult
 import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
-import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
-import okhttp3.mockwebserver.SocketPolicy
 
 class ProfileLatencyProbeTest {
-    @Test
-    fun `successful primary check does not request fallback`() = runBlocking {
-        MockWebServer().use { controller ->
-            controller.enqueue(response(200, "{\"delay\":219}"))
-            controller.start()
+    private val proxy = LocalProxyConfig(3128, "temporary", "test-secret")
 
-            assertEquals(219, ProfileLatencyProbe.measure(controller.port, "test-secret", 2))
-            assertEquals(1, controller.requestCount)
-            val request = controller.takeRequest()
-            assertTrue(request.path.orEmpty().startsWith("/proxies/profile_2/delay?"))
-            assertEquals("Bearer test-secret", request.getHeader("Authorization"))
-            assertTrue(request.path.orEmpty().contains("www.gstatic.com"))
+    @Test
+    fun successfulPrimaryCheckDoesNotRequestFallback() = runBlocking {
+        var requests = 0
+        val delay = ProfileLatencyProbe.measure(proxy, 2) {
+            requests++
+            assertEquals(proxy.copy(username = "temporary-profile_2"), it.proxy)
+            assertEquals(1, it.maxAttempts)
+            assertTrue(it.fallbackUrls.isEmpty())
+            TunnelValidationResult(true, emptyList())
         }
+        assertTrue(delay > 0)
+        assertEquals(1, requests)
     }
 
     @Test
-    fun `failed Google request uses independent destination through same profile`() = runBlocking {
-        MockWebServer().use { controller ->
-            controller.enqueue(response(503, "{\"message\":\"timeout\"}"))
-            controller.enqueue(response(200, "{\"delay\":143}"))
-            controller.start()
-
-            assertEquals(143, ProfileLatencyProbe.measure(controller.port, "test-secret", 2))
-            val primary = controller.takeRequest()
-            val fallback = controller.takeRequest()
-            assertTrue(primary.path.orEmpty().contains("www.gstatic.com"))
-            assertTrue(fallback.path.orEmpty().contains("cp.cloudflare.com"))
-            assertTrue(fallback.path.orEmpty().startsWith("/proxies/profile_2/delay?"))
-            assertEquals("Bearer test-secret", fallback.getHeader("Authorization"))
+    fun failedGoogleRequestUsesIndependentDestinationThroughSameProfile() = runBlocking {
+        val urls = mutableListOf<String>()
+        ProfileLatencyProbe.measure(proxy, 2) {
+            urls += it.url
+            assertEquals(proxy.copy(username = "temporary-profile_2"), it.proxy)
+            TunnelValidationResult(urls.size == 2, emptyList())
         }
+        assertEquals(listOf("https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204"), urls)
     }
 
     @Test
-    fun `two failed destinations still report failure`() = runBlocking {
-        MockWebServer().use { controller ->
-            controller.enqueue(response(503, "{}"))
-            controller.enqueue(response(503, "{}"))
-            controller.start()
-
-            assertFailsWith<IOException> {
-                ProfileLatencyProbe.measure(controller.port, "test-secret", 2)
+    fun twoFailedDestinationsStillReportFailure() = runBlocking {
+        var requests = 0
+        assertFailsWith<IOException> {
+            ProfileLatencyProbe.measure(proxy, 2) {
+                requests++
+                TunnelValidationResult(false, emptyList())
             }
-            assertEquals(2, controller.requestCount)
         }
+        assertEquals(2, requests)
     }
 
     @Test
-    fun `zero delay is not reported as a successful measurement`() = runBlocking {
-        MockWebServer().use { controller ->
-            controller.enqueue(response(200, "{\"delay\":0}"))
-            controller.enqueue(response(200, "{\"delay\":155}"))
-            controller.start()
-
-            assertEquals(155, ProfileLatencyProbe.measure(controller.port, "test-secret", 2))
-            assertEquals(2, controller.requestCount)
+    fun cancellationStopsFallback() = runBlocking {
+        var requests = 0
+        assertFailsWith<CancellationException> {
+            ProfileLatencyProbe.measure(proxy, 2) {
+                requests++
+                throw CancellationException()
+            }
         }
+        assertEquals(1, requests)
     }
-
-    private fun response(code: Int, body: String) = MockResponse()
-        .setResponseCode(code)
-        .setBody(body)
-        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
 }

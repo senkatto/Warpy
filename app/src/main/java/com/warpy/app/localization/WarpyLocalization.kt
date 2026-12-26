@@ -125,6 +125,7 @@ internal object WarpyLocalization {
         "Подключиться к новому профилю?" to "Connect to the new profile?",
         "Подключиться" to "Connect",
         "Оставить текущий" to "Keep current",
+        "Только добавить" to "Add only",
         "Подключение" to "Connection",
         "Подключение..." to "Connecting...",
         "Подключено" to "Connected",
@@ -132,6 +133,7 @@ internal object WarpyLocalization {
         "Подробности подключения и отчет для диагностики" to "Connection details and diagnostic report",
         "Поиск" to "Search",
         "Показать QR" to "Show QR code",
+        "Ссылка не помещается в QR-код. Скопируйте её в буфер." to "The link is too long for a QR code. Copy it to the clipboard.",
         "Последние события" to "Recent events",
         "Постоянный VPN" to "Always-on VPN",
         "Превышено время ожидания сервера" to "Server timed out",
@@ -145,6 +147,10 @@ internal object WarpyLocalization {
         "Протокол" to "Protocol",
         "Профили" to "Profiles",
         "Профиль" to "Profile",
+        "Выбранный профиль" to "Selected profile",
+        "Активный профиль" to "Active profile",
+        "Связь подтверждена" to "Last verified",
+        "Не удалось подтвердить связь через туннель" to "Could not verify the connection through the tunnel",
         "Профиль не выбран." to "No profile selected.",
         "Профиль не настроен или конфиг пустой" to "The profile is incomplete or its configuration is empty",
         "Профиль не подключился: TLS-сертификат не совпадает с SNI" to
@@ -214,6 +220,9 @@ internal object WarpyLocalization {
         "Android не разрешил запустить VPN в фоне. Откройте Warpy и повторите" to
             "Android blocked the VPN from starting in the background. Open Warpy and try again",
         "Конфиг пустой." to "The configuration is empty.",
+        "Мобильный резерв при сбое Wi-Fi" to "Mobile fallback on Wi-Fi failure",
+        "Разрешить расход мобильного трафика, если VPN не отвечает даже при сильном сигнале Wi-Fi." to
+            "Allow mobile data if the VPN stops responding even with a strong Wi-Fi signal.",
         "Автоматически восстанавливать VPN после сна и смены сети" to
             "Automatically restore VPN after sleep and network changes",
         "Включать VPN после перезагрузки, если он работал" to
@@ -248,6 +257,8 @@ internal object WarpyLocalization {
                 "Version ${source.removePrefix("Доступна версия ")} is available"
             source.startsWith("Установлена версия ") ->
                 "Version ${source.removePrefix("Установлена версия ")} is installed"
+            source.startsWith("Туннель отвечает за ") ->
+                "Tunnel responded in " + source.substringAfter("Туннель отвечает за ").replace(" мс", " ms")
             source.startsWith("Сервер подписки вернул HTTP ") ->
                 "Subscription server returned HTTP ${source.removePrefix("Сервер подписки вернул HTTP ")}"
             source.startsWith("Профиль «") && source.endsWith("» будет удалён.") ->

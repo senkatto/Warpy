@@ -71,18 +71,20 @@ object SingBoxConfigBuilder {
             .put("inbounds", inbounds)
             .put("outbounds", outbounds)
             .apply { if (endpoints.length() > 0) put("endpoints", endpoints) }
-            .put("route", route(settings, filesDir, settings.profile, tunneledSites, probes))
+            .put("route", route(settings, filesDir, settings.profile, tunneledSites, localProxy, probes))
             .toString(2)
     }
 
     fun buildProbe(
         settings: AppSettings,
-        controllerPort: Int,
-        controllerSecret: String,
+        proxy: LocalProxyConfig,
         profileIndices: List<Int> = settings.profiles.indices.toList(),
     ): String {
         val outbounds = JSONArray()
-        val outboundTags = JSONArray()
+        val probes = profileIndices.associate { index ->
+            val tag = "profile_$index"
+            tag to proxy.forOutbound(tag)
+        }
         val endpoints = JSONArray()
         profileIndices.forEach { index ->
             val profile = settings.profiles[index]
@@ -92,20 +94,13 @@ object SingBoxConfigBuilder {
             } else {
                 outbounds.put(profile.toOutbound(tag))
             }
-            outboundTags.put(tag)
         }
-        outbounds.put(
-            JSONObject()
-                .put("type", "selector")
-                .put("tag", CoreContract.Tags.proxy)
-                .put("outbounds", outboundTags)
-                .put("default", "profile_${profileIndices.first()}"),
-        )
         outbounds.put(JSONObject(mapOf("type" to "direct", "tag" to CoreContract.Tags.direct)))
         outbounds.put(JSONObject(mapOf("type" to "block", "tag" to CoreContract.Tags.block)))
 
         return JSONObject()
             .put("log", JSONObject(mapOf("level" to "warn")))
+            .put("inbounds", JSONArray().put(localHealthProxyInbound(proxy, probes.values, includeDefault = false)))
             .put(
                 "dns",
                 JSONObject()
@@ -126,22 +121,14 @@ object SingBoxConfigBuilder {
                 "route",
                 JSONObject()
                     .put("auto_detect_interface", true)
-                    .put("final", CoreContract.Tags.direct)
+                    .put("rules", proxyRules(null, probes))
+                    .put("final", CoreContract.Tags.block)
                     .put(
                         "default_domain_resolver",
                         JSONObject()
                             .put("server", "probe-dns")
                             .put("strategy", CoreContract.Dns.strategy),
                     ),
-            )
-            .put(
-                "experimental",
-                JSONObject().put(
-                    "clash_api",
-                    JSONObject()
-                        .put("external_controller", "127.0.0.1:$controllerPort")
-                        .put("secret", controllerSecret),
-                ),
             )
             .toString(2)
     }
@@ -175,15 +162,18 @@ object SingBoxConfigBuilder {
     private fun localHealthProxyInbound(
         config: LocalProxyConfig,
         probes: Collection<LocalProxyConfig>,
+        includeDefault: Boolean = true,
     ): JSONObject = JSONObject()
-        .put("type", "mixed")
+        .put("type", "http")
         .put("tag", "health-proxy-in")
         .put("listen", "127.0.0.1")
         .put("listen_port", config.port)
         .put(
             "users",
             JSONArray().apply {
-                for (user in listOf(config) + probes) {
+                val users = if (includeDefault) listOf(config) + probes else probes
+                require(users.isNotEmpty() && users.all { it.username.isNotBlank() && it.password.isNotBlank() })
+                for (user in users) {
                     put(JSONObject().put("username", user.username).put("password", user.password))
                 }
             },
@@ -248,16 +238,16 @@ object SingBoxConfigBuilder {
             .put("strategy", CoreContract.Dns.strategy)
     }
 
-    private fun route(
-        settings: AppSettings,
-        filesDir: String,
-        activeProfile: VpnProfile?,
-        tunneledSites: JSONArray,
+    // A loopback listener is reachable from other Android apps, including excluded ones.
+    // Only the session's named checks may reach an outbound. Never fall through to site rules.
+    private fun proxyRules(
+        localProxy: LocalProxyConfig?,
         probes: Map<String, LocalProxyConfig>,
-    ): JSONObject {
+    ): JSONArray {
         val rules = JSONArray()
-        // Check a specific transport without moving any app traffic off the live selector.
-        for ((tag, user) in probes) {
+        val users = if (localProxy == null) probes else probes + (CoreContract.Tags.proxy to localProxy)
+        if (users.isEmpty()) return rules
+        for ((tag, user) in users) {
             rules.put(
                 JSONObject()
                     .put("inbound", JSONArray().put("health-proxy-in"))
@@ -265,13 +255,23 @@ object SingBoxConfigBuilder {
                     .put("outbound", tag),
             )
         }
-        rules
-            .put(
-                JSONObject()
-                    .put("inbound", JSONArray().put("health-proxy-in"))
-                    .put("outbound", CoreContract.Tags.proxy),
-            )
-            .put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
+        return rules.put(
+            JSONObject()
+                .put("inbound", JSONArray().put("health-proxy-in"))
+                .put("outbound", CoreContract.Tags.block),
+        )
+    }
+
+    private fun route(
+        settings: AppSettings,
+        filesDir: String,
+        activeProfile: VpnProfile?,
+        tunneledSites: JSONArray,
+        localProxy: LocalProxyConfig?,
+        probes: Map<String, LocalProxyConfig>,
+    ): JSONObject {
+        val rules = proxyRules(localProxy, probes)
+        rules.put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
         rules.put(
             JSONObject()
                 .put("ip_cidr", JSONArray().put("::/0"))

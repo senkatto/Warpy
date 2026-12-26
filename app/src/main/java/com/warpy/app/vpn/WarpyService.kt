@@ -130,6 +130,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     private var interfaceListener: InterfaceUpdateListener? = null
     @Volatile private var localProxyConfig: LocalProxyConfig? = null
+    @Volatile private var appTunnelPolicy: AppTunnelPolicy? = null
     @Volatile private var activeOutboundTag: String? = null
     @Volatile private var protocolPair: ProtocolPair? = null
     @Volatile private var lastProbeFailure: String? = null
@@ -635,6 +636,8 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         lastProbeFailure = null
         var probedNetwork: Network? = null
         val proxyConfig = localProxyConfig ?: return false
+        val probedUpstream = upstreamNetwork
+        val probedTag = activeOutboundTag
         val observed = networkMonitor?.currentState()
             ?.takeIf { it.wifiAtRisk && it.network == upstreamNetwork }?.toIdentity()
         val result = tunnelValidator.validateSession(
@@ -668,7 +671,11 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         if (!result.isValid && (sameTunnel || result.proxy?.isValid == false) && observed != null && stabilityMode) {
             networkMonitor?.reportWifiFailure(observed)
         }
-        result.isValid && sameTunnel
+        val verified = result.isValid && sameTunnel
+        if (verified && localProxyConfig === proxyConfig && upstreamNetwork == probedUpstream && activeOutboundTag == probedTag) {
+            verifiedAt = System.currentTimeMillis()
+        }
+        verified
     }
 
     private fun stopCore(clearSavedConfig: Boolean = false, startId: Int? = null) {
@@ -982,6 +989,8 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
     )
 
     private fun startCommandServer(settings: com.warpy.app.model.AppSettings): StartedCore {
+        appTunnelPolicy = settings.appTunnelPolicy()
+        verifiedAt = 0L
         return LocalProxyStartupRetrier.start(
             maxAttempts = LOCAL_PROXY_BIND_ATTEMPTS,
             allocateProxy = ::createLocalProxyConfig,
@@ -1276,6 +1285,10 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             return ConnectionRecoveryResult.Exhausted("Не удалось восстановить соединение")
         }
 
+        val failedWifi = networkMonitor?.currentState()?.takeIf {
+            it.network == currentNetwork && !it.wifiAtRisk &&
+                it.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        }?.toIdentity()
         resetCoreNetwork("${request.reason}/recovery")
         val connectionsReset = closeTunnelConnections("${request.reason}/recovery")
         if (connectionsReset) {
@@ -1292,6 +1305,17 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         }
 
         if (tryAlternate(generation)) return completedRecovery(request, connectionsAlreadyReset = true)
+        // Only a confirmed tunnel outage may use metered data on otherwise healthy Wi-Fi.
+        // A single unavailable destination or an old callback cannot trigger the switch.
+        if (failedWifi != null && shouldTryCellularRescue(
+                request.reason, stabilityMode,
+                runCatching { SettingsStore(this@WarpyService).cellularRescueEnabled() }.getOrDefault(false),
+                failedWifi, networkMonitor?.currentState()?.toIdentity(),
+            )
+        ) {
+            ensureSessionOperationCurrent(generation)
+            networkMonitor?.reportWifiFailure(failedWifi, confirmedOutage = true)
+        }
         Log.w(TAG, "connection reset did not recover tunnel reason=${request.reason}; requesting clean restart")
         return ConnectionRecoveryResult.Exhausted("Не удалось восстановить соединение")
     }
@@ -1533,26 +1557,17 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 }
             }
 
-            val includePackages = options.includePackage.toList()
-                .filter { it != packageName }
-                .distinct()
-            val excludePackages = options.excludePackage.toList()
-                .filter { it != packageName }
-                .distinct()
-
-            if (includePackages.isNotEmpty()) {
-                (includePackages + packageName).forEach {
-                    runCatching { builder.addAllowedApplication(it) }
-                        .onFailure { error -> if (error is NameNotFoundException) Log.w(TAG, "missing app $it") }
-                }
-            } else {
-                excludePackages.forEach {
-                    runCatching { builder.addDisallowedApplication(it) }
-                        .onFailure { error -> if (error is NameNotFoundException) Log.w(TAG, "missing app $it") }
-                }
-            }
         }
 
+        checkNotNull(appTunnelPolicy).applyTo(packageName) { name, include ->
+            try {
+                if (include) builder.addAllowedApplication(name) else builder.addDisallowedApplication(name)
+                true
+            } catch (_: NameNotFoundException) {
+                Log.w(TAG, "Skipping uninstalled app in VPN policy")
+                false
+            }
+        }
         val fd = builder.establish() ?: error("android: establish VPN failed")
         if (!claimTun(fd)) {
             runCatching { fd.close() }
@@ -1819,7 +1834,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                         generation = snapshot.generation,
                         observedConnectedAt = snapshot.connectedAtElapsedMillis,
                         request = RecoveryRequest(
-                            reason = "background-watchdog",
+                            reason = WATCHDOG_RECOVERY,
                             probeBeforeRefresh = false,
                             resetConnectionsOnSuccess = true,
                         ),
@@ -1853,6 +1868,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun setActiveOutboundTag(tag: String?) {
+        if (tag != activeOutboundTag) verifiedAt = 0L
         activeOutboundTag = tag
     }
 
@@ -2022,6 +2038,9 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         fun shouldBeRunning(context: Context): Boolean =
             context.getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SHOULD_BE_RUNNING, false)
 
+        @Volatile private var verifiedAt = 0L
+        fun lastVerifiedAt(): Long = if (publishedLocalProxyConfig == null) 0L else verifiedAt
+
         fun activeProxyPort(): Int = publishedLocalProxyConfig?.port ?: 0
 
         internal fun activePhysicalNetwork(): Network? = publishedPhysicalNetwork
@@ -2087,7 +2106,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val KEY_CONNECTED_AT_ELAPSED = "connected_at_elapsed"
         private const val KEY_ACTIVE_OUTBOUND_TAG = "active_outbound_tag"
         private const val KEY_STATUS_EVENTS = "status_events"
-        private const val MAX_STATUS_EVENTS = 24
+        private const val MAX_STATUS_EVENTS = 128
         private const val TAG = "WarpyService"
 
         private const val PROXY_GROUP_TAG = "proxy"
@@ -2126,14 +2145,6 @@ private inline fun RoutePrefixIterator.forEachRoute(action: (RoutePrefix) -> Uni
     while (hasNext()) {
         action(next())
     }
-}
-
-private fun StringIterator.toList(): List<String> {
-    val list = mutableListOf<String>()
-    while (hasNext()) {
-        list.add(next())
-    }
-    return list
 }
 
 internal fun boxNetworkInterfaces(

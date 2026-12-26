@@ -175,6 +175,12 @@ impl VpnEngine {
             .lifecycle
             .lock()
             .map_err(|_| "Управление VPN недоступно".to_string())?;
+        self.finish_stop()
+    }
+
+    // Called with lifecycle held, including when a client disappears after
+    // CancelStart and never sends the follow-up Stop.
+    fn finish_stop(&self) -> Result<(), String> {
         self.set_desired_config(None);
         self.set_desired_kill_switch(false);
         self.clear_selector_control();
@@ -220,8 +226,8 @@ impl VpnEngine {
             .lifecycle
             .lock()
             .map_err(|_| "Управление VPN недоступно".to_string())?;
-        if self.start_cancelled.swap(false, Ordering::AcqRel) {
-            self.set_state(EngineState::Stopped);
+        if self.start_cancelled.load(Ordering::Acquire) {
+            self.finish_stop()?;
             return Err(START_CANCELLED.to_string());
         }
         #[cfg(windows)]
@@ -264,7 +270,7 @@ impl VpnEngine {
             if error == START_CANCELLED {
                 self.start_cancelled.store(false, Ordering::Release);
             }
-            if !preserve_kill_switch {
+            if !preserve_kill_switch || error == START_CANCELLED {
                 self.set_desired_config(None);
                 self.set_desired_kill_switch(false);
                 self.clear_selector_control();
@@ -426,6 +432,17 @@ impl VpnEngine {
     }
 
     pub(crate) fn maintain(&self, paths: &EnginePaths) -> Option<String> {
+        if self.start_cancelled.load(Ordering::Acquire) {
+            let _lifecycle = self.lifecycle.try_lock().ok()?;
+            if self.start_cancelled.load(Ordering::Acquire) && !self.desired_running() {
+                return Some(if self.finish_stop().is_ok() {
+                    "vpn event=stopped reason=cancelled".into()
+                } else {
+                    "vpn event=stop-failed reason=cancelled".into()
+                });
+            }
+            return None;
+        }
         self.observe_core();
         let kill_switch_event = self.maintain_kill_switch(paths);
         if self.current_state() != EngineState::Recovering || !self.recovery_is_due() {
@@ -467,11 +484,9 @@ impl VpnEngine {
         ) {
             Ok(()) => {
                 self.reset_recovery();
-                Some(format!(
-                    "recovery: соединение восстановлено с попытки {attempt}"
-                ))
+                Some(format!("vpn event=recovered attempt={attempt}"))
             }
-            Err(error) => {
+            Err(_) => {
                 let _ = self.stop_core();
                 if self.start_cancelled.load(Ordering::Acquire) {
                     self.reset_recovery();
@@ -487,7 +502,7 @@ impl VpnEngine {
                     self.set_state(EngineState::Recovering);
                 }
                 Some(format!(
-                    "recovery {attempt}/{MAX_RECOVERY_ATTEMPTS}: {error}"
+                    "vpn event=recovery-failed attempt={attempt} limit={MAX_RECOVERY_ATTEMPTS}"
                 ))
             }
         }
@@ -515,11 +530,24 @@ impl VpnEngine {
             return None;
         }
 
+        let mut cause = "retry";
         if state == EngineState::Connected {
-            let healthy = self.verify_tunnel(true).is_ok();
-            let failed = self.recovery.lock().ok()?.record_health(healthy);
+            let result = self.probe_tunnel(true);
+            let healthy = result.is_ok();
+            if let Err((stage, _)) = result {
+                cause = stage;
+            }
+            let (pending, failed) = {
+                let mut recovery = self.recovery.lock().ok()?;
+                (
+                    recovery.awaiting_confirmation(),
+                    recovery.record_health(healthy),
+                )
+            };
             if !healthy && !failed {
-                return None;
+                return Some(format!(
+                    "vpn event=probe-failed trigger={trigger} stage={cause} action=recheck"
+                ));
             }
             match self.try_alternate(healthy) {
                 Ok(true) => {
@@ -529,11 +557,16 @@ impl VpnEngine {
                         "VLESS"
                     };
                     return Some(format!(
-                        "connectivity {trigger}: verified automatic switch to {protocol}"
+                        "vpn event=switch trigger={trigger} reason={} protocol={protocol}",
+                        if healthy { "primary-restored" } else { cause }
                     ));
                 }
+                Ok(false) if healthy && pending => {
+                    return Some(format!("vpn event=probe-restored trigger={trigger}"));
+                }
                 Ok(false) if healthy => return None,
-                _ => {}
+                Ok(false) => {}
+                Err(_) => cause = "selector",
             }
         }
 
@@ -543,7 +576,7 @@ impl VpnEngine {
 
         self.request_recovery();
         Some(format!(
-            "connectivity {trigger}: tunnel validation failed, recovery requested"
+            "vpn event=recovery-requested trigger={trigger} reason={cause}"
         ))
     }
 
@@ -709,18 +742,26 @@ impl VpnEngine {
 
     #[cfg(windows)]
     fn verify_tunnel(&self, once: bool) -> Result<(), String> {
+        self.probe_tunnel(once).map_err(|(_, message)| message)
+    }
+
+    // Only the stage goes to the service log; the error may contain a server
+    // address, an application name or other private details.
+    #[cfg(windows)]
+    fn probe_tunnel(&self, once: bool) -> Result<(), (&'static str, String)> {
         let probe = self
             .tunnel_probe
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|error| ("probe", error.to_string()))?
             .clone()
-            .ok_or_else(|| "VPN probe is not ready".to_string())?;
+            .ok_or_else(|| ("probe", "VPN probe is not ready".to_string()))?;
         if once {
-            crate::vpn_probe::verify_tunnel_once(&probe)?;
+            crate::vpn_probe::verify_tunnel_once(&probe)
         } else {
-            crate::vpn_probe::verify_tunnel(&probe)?;
+            crate::vpn_probe::verify_tunnel(&probe)
         }
-        crate::vpn_probe::verify_system_tun()
+        .map_err(|error| ("proxy-https", error))?;
+        crate::vpn_probe::verify_system_tun().map_err(|error| ("tun-dns", error))
     }
 
     #[cfg(windows)]
@@ -1552,6 +1593,28 @@ mod log_tests {
         is_tunnel_interface, is_virtual_interface, last_log_message, set_default_interface,
         EngineState,
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn monitoring_reports_only_the_failed_stage_and_waits_for_confirmation() {
+        let engine = super::VpnEngine::new();
+        engine.set_desired_config(Some("private-config".into()));
+        engine.set_state(EngineState::Connected);
+        // No local probe is supplied. This exercises the missing-probe
+        // path without creating a tunnel or contacting any remote service.
+        assert_eq!(
+            engine.handle_connectivity_event("resume").as_deref(),
+            Some("vpn event=probe-failed trigger=resume stage=probe action=recheck")
+        );
+        assert_eq!(engine.current_state(), EngineState::Connected);
+        assert!(engine.confirm_outage_soon());
+        assert_eq!(
+            engine.handle_connectivity_event("periodic").as_deref(),
+            Some("vpn event=recovery-requested trigger=periodic reason=probe")
+        );
+        assert_eq!(engine.current_state(), EngineState::Recovering);
+        assert!(engine.desired_running());
+    }
 
     #[cfg(windows)]
     #[test]

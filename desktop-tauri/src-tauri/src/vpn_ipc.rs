@@ -147,7 +147,7 @@ pub(crate) fn run_server<F, E>(
     on_client_error: E,
 ) -> Result<(), String>
 where
-    F: Fn(VpnRequest) -> Result<Value, String> + Sync,
+    F: Fn(VpnRequest, u32) -> Result<Value, String> + Sync,
     E: Fn(&str) + Sync,
 {
     run_server_named(PIPE_NAME, running, handler, on_client_error)
@@ -160,7 +160,7 @@ fn run_server_named<F, E>(
     on_client_error: E,
 ) -> Result<(), String>
 where
-    F: Fn(VpnRequest) -> Result<Value, String> + Sync,
+    F: Fn(VpnRequest, u32) -> Result<Value, String> + Sync,
     E: Fn(&str) + Sync,
 {
     let security = PipeSecurity::new()?;
@@ -205,10 +205,10 @@ where
             let on_client_error = &on_client_error;
             scope.spawn(move || {
                 let client_result = (|| {
-                    verify_peer_process_image(pipe.raw(), true)?;
+                    let client_pid = verify_peer_process_image(pipe.raw(), true)?;
                     let request_bytes = read_frame(pipe.raw(), IO_TIMEOUT)?;
                     let response = match serde_json::from_slice::<VpnRequest>(&request_bytes) {
-                        Ok(request) => match handler(request) {
+                        Ok(request) => match handler(request, client_pid) {
                             Ok(value) => VpnResponse::Ok(value),
                             Err(error) => VpnResponse::Error(error),
                         },
@@ -398,7 +398,7 @@ fn verify_service_process(pipe: HANDLE) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_peer_process_image(pipe: HANDLE, client: bool) -> Result<(), String> {
+fn verify_peer_process_image(pipe: HANDLE, client: bool) -> Result<u32, String> {
     let process_id = named_pipe_process_id(pipe, client)?;
 
     let actual = process_image_path(process_id)?;
@@ -410,7 +410,7 @@ fn verify_peer_process_image(pipe: HANDLE, client: bool) -> Result<(), String> {
             normalized_path(&actual)
         ));
     }
-    Ok(())
+    Ok(process_id)
 }
 
 fn process_image_path(process_id: u32) -> Result<PathBuf, String> {
@@ -615,8 +615,9 @@ mod tests {
             run_server_named(
                 &server_pipe_name,
                 &server_running,
-                |request| {
+                |request, client_pid| {
                     server_running.store(false, Ordering::Release);
+                    assert_eq!(client_pid, std::process::id());
                     match request {
                         VpnRequest::Status => Ok(json!("Connected")),
                         _ => Err("unexpected request".to_string()),
@@ -652,7 +653,7 @@ mod tests {
                 run_server_named(
                     &pipe_name,
                     &running,
-                    |_| {
+                    |_, _| {
                         if !release.load(Ordering::Acquire) {
                             let _ = entered.send(());
                             let deadline = Instant::now() + Duration::from_secs(2);

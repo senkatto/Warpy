@@ -17,7 +17,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{sync_channel, Receiver, RecvTimeoutError},
+        mpsc::{channel, sync_channel, Receiver, RecvTimeoutError},
         Arc, Mutex,
     },
     thread,
@@ -42,7 +42,10 @@ use windows_sys::Win32::{
         SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR,
     },
-    System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    System::{
+        RemoteDesktop::ProcessIdToSessionId,
+        Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    },
 };
 
 pub(crate) const SERVICE_NAME: &str = "WarpyVpnService";
@@ -66,6 +69,9 @@ fn service_main(_arguments: Vec<OsString>) {
 fn run_service() -> Result<(), String> {
     let running = Arc::new(AtomicBool::new(true));
     let (connectivity_sender, connectivity_receiver) = sync_channel(16);
+    // Do not block the SCM callback on core shutdown or drop a logoff in a
+    // burst of network notifications.
+    let (logoff_sender, logoffs) = channel();
     let handler_running = Arc::clone(&running);
     let handler_connectivity_sender = connectivity_sender.clone();
     let event_handler = move |event| match event {
@@ -89,6 +95,12 @@ fn run_service() -> Result<(), String> {
             let _ = handler_connectivity_sender.try_send(ConnectivityEvent::Unlock);
             ServiceControlHandlerResult::NoError
         }
+        ServiceControl::SessionChange(change)
+            if change.reason == SessionChangeReason::SessionLogoff =>
+        {
+            let _ = logoff_sender.send(change.notification.session_id);
+            ServiceControlHandlerResult::NoError
+        }
         _ => ServiceControlHandlerResult::NotImplemented,
     };
     let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)
@@ -108,7 +120,8 @@ fn run_service() -> Result<(), String> {
         let _ = fs::remove_file(paths.app_dir.join(RESUME_SESSION_FILE));
         let engine = Arc::new(VpnEngine::new());
         engine.prepare(&paths)?;
-        let ui_process_id = Arc::new(Mutex::new(None::<u32>));
+        let ui_process_id = Mutex::new(None::<u32>);
+        let owner = Arc::new(SessionOwner::default());
         let network_context = Arc::new(Mutex::new(NetworkContextSnapshot::default()));
         status_handle
             .set_service_status(service_status(
@@ -133,13 +146,11 @@ fn run_service() -> Result<(), String> {
 
         let connectivity_engine = Arc::clone(&engine);
         let connectivity_running = Arc::clone(&running);
-        let connectivity_ui_process_id = Arc::clone(&ui_process_id);
         let connectivity_network_context = Arc::clone(&network_context);
         let connectivity_monitor = thread::spawn(move || {
             run_connectivity_monitor(
                 connectivity_running,
                 connectivity_engine,
-                connectivity_ui_process_id,
                 connectivity_network_context,
                 connectivity_receiver,
             );
@@ -148,20 +159,25 @@ fn run_service() -> Result<(), String> {
         let monitor_engine = Arc::clone(&engine);
         let monitor_paths = paths.clone();
         let monitor_running = Arc::clone(&running);
-        let monitor_ui_process_id = Arc::clone(&ui_process_id);
+        let monitor_owner = Arc::clone(&owner);
         let monitor = thread::spawn(move || {
             while monitor_running.load(Ordering::Acquire) {
-                if attached_ui_is_alive(monitor_ui_process_id.as_ref()) {
-                    if let Some(event) = monitor_engine.maintain(&monitor_paths) {
-                        append_service_log(&event);
+                // Quit explicitly sends Stop. A lost tray process is not a
+                // disconnect request; keep both recovery and the kill switch.
+                for session in logoffs.try_iter() {
+                    match monitor_owner.logoff(session, || {
+                        if monitor_engine.status() == "Stopped" {
+                            return Ok(());
+                        }
+                        monitor_engine.stop()
+                    }) {
+                        Ok(true) => append_service_log("vpn event=stopped reason=session-logoff"),
+                        Ok(false) => {}
+                        Err(_) => append_service_log("vpn event=stop-failed reason=session-logoff"),
                     }
-                } else if monitor_engine.status() != "Stopped" {
-                    match monitor_engine.stop() {
-                        Ok(()) => append_service_log("VPN stopped: Warpy tray process exited"),
-                        Err(error) => append_service_log(&format!(
-                            "failed to stop VPN after Warpy tray process exited: {error}"
-                        )),
-                    }
+                }
+                if let Some(event) = monitor_engine.maintain(&monitor_paths) {
+                    append_service_log(&event);
                 }
                 for _ in 0..5 {
                     if !monitor_running.load(Ordering::Acquire) {
@@ -174,13 +190,15 @@ fn run_service() -> Result<(), String> {
 
         let result = run_server(
             &running,
-            |request| {
+            |request, client_pid| {
                 handle_request(
                     engine.as_ref(),
                     &paths,
-                    ui_process_id.as_ref(),
+                    &ui_process_id,
+                    &owner,
                     network_context.as_ref(),
                     request,
+                    client_pid,
                 )
             },
             |error| append_service_log(&format!("IPC: {error}")),
@@ -211,7 +229,6 @@ fn run_service() -> Result<(), String> {
 fn run_connectivity_monitor(
     running: Arc<AtomicBool>,
     engine: Arc<VpnEngine>,
-    ui_process_id: Arc<Mutex<Option<u32>>>,
     network_context: Arc<Mutex<NetworkContextSnapshot>>,
     receiver: Receiver<ConnectivityEvent>,
 ) {
@@ -248,9 +265,6 @@ fn run_connectivity_monitor(
             network_context.as_ref(),
             &mut network_generation,
         );
-        if !attached_ui_is_alive(ui_process_id.as_ref()) {
-            continue;
-        }
         if let Some(event) = engine.handle_connectivity_event(trigger.label()) {
             append_service_log(&event);
         }
@@ -287,8 +301,10 @@ fn handle_request(
     engine: &VpnEngine,
     paths: &EnginePaths,
     ui_process_id: &Mutex<Option<u32>>,
+    owner: &SessionOwner,
     network_context: &Mutex<NetworkContextSnapshot>,
     request: VpnRequest,
+    client_pid: u32,
 ) -> Result<Value, String> {
     match request {
         VpnRequest::Status => Ok(json!(engine.status())),
@@ -314,7 +330,7 @@ fn handle_request(
         }
         VpnRequest::KillSwitchStatus => Ok(json!(engine.kill_switch_status())),
         VpnRequest::AttachUi { process_id } => {
-            if !process_is_running(process_id) {
+            if process_id != client_pid || !process_is_running(process_id) {
                 return Err("Warpy tray process is not running".to_string());
             }
             *ui_process_id
@@ -326,12 +342,12 @@ fn handle_request(
             let process_id = ui_process_id
                 .lock()
                 .map_err(|_| "Warpy tray state is unavailable".to_string())?
-                .filter(|process_id| process_is_running(*process_id));
+                .filter(|id| *id == client_pid && process_is_running(*id));
             crate::windows_autostart::configure(enabled, process_id)?;
             Ok(Value::Null)
         }
         VpnRequest::ForgetOutbound { outbound } => {
-            if !attached_ui_is_alive(ui_process_id) {
+            if !attached_ui_is_alive(ui_process_id, client_pid) {
                 return Err("Warpy must be running in the notification area".to_string());
             }
             engine.forget_outbound(&outbound)?;
@@ -342,22 +358,26 @@ fn handle_request(
             config,
             kill_switch,
         } => {
-            if !attached_ui_is_alive(ui_process_id) {
+            if !attached_ui_is_alive(ui_process_id, client_pid) {
                 return Err("Warpy must be running in the notification area".to_string());
             }
-            match engine.start(paths, &config, kill_switch) {
+            let mut session = 0;
+            if unsafe { ProcessIdToSessionId(client_pid, &mut session) } == 0 {
+                return Err("Cannot determine the Warpy user session".into());
+            }
+            match owner.start(session, || engine.start(paths, &config, kill_switch)) {
                 Ok(()) => {
                     append_service_log(&format!("kill switch: {}", engine.kill_switch_status()));
                     Ok(Value::Null)
                 }
                 Err(error) => {
-                    append_service_log(&format!("start failed: {error}"));
+                    append_service_log("vpn event=start-failed");
                     Err(error)
                 }
             }
         }
         VpnRequest::SwitchOutbound { outbound } => {
-            if !attached_ui_is_alive(ui_process_id) {
+            if !attached_ui_is_alive(ui_process_id, client_pid) {
                 return Err("Warpy must be running in the notification area".to_string());
             }
             engine.switch_outbound(&outbound)?;
@@ -370,8 +390,41 @@ fn handle_request(
         }
         VpnRequest::Stop => {
             engine.stop()?;
+            append_service_log("vpn event=stopped reason=client-request");
             Ok(Value::Null)
         }
+    }
+}
+
+// A restarted UI reattaches to the running tunnel without changing ownership.
+// Serialize Start with logoff; Stop and CancelStart must still interrupt startup.
+#[derive(Default)]
+struct SessionOwner(Mutex<Option<u32>>);
+
+impl SessionOwner {
+    fn start(
+        &self,
+        session: u32,
+        start: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut owner = self.0.lock().map_err(|_| "VPN session unavailable")?;
+        start()?;
+        *owner = Some(session);
+        Ok(())
+    }
+
+    fn logoff(
+        &self,
+        session: u32,
+        stop: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let mut owner = self.0.lock().map_err(|_| "VPN session unavailable")?;
+        if *owner != Some(session) {
+            return Ok(false);
+        }
+        stop()?;
+        *owner = None;
+        Ok(true)
     }
 }
 
@@ -394,12 +447,12 @@ fn collect_service_diagnostics(engine: &VpnEngine, paths: &EnginePaths) -> Servi
     }
 }
 
-fn attached_ui_is_alive(ui_process_id: &Mutex<Option<u32>>) -> bool {
+fn attached_ui_is_alive(ui_process_id: &Mutex<Option<u32>>, client_pid: u32) -> bool {
     ui_process_id
         .lock()
         .ok()
         .and_then(|process_id| *process_id)
-        .is_some_and(process_is_running)
+        .is_some_and(|id| id == client_pid && process_is_running(id))
 }
 
 fn process_is_running(process_id: u32) -> bool {
@@ -680,7 +733,15 @@ fn append_service_log(message: &str) {
     let path = dir.join("service.log");
     let _ = rotate_log(&path);
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{}", message.replace(['\r', '\n'], " "));
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let _ = writeln!(
+            file,
+            "ts_ms={timestamp} {}",
+            message.replace(['\r', '\n'], " ")
+        );
     }
 }
 
@@ -690,7 +751,60 @@ pub(crate) fn log_error(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::process_is_running;
+    use super::{
+        attached_ui_is_alive, handle_request, process_is_running, EnginePaths, Mutex,
+        NetworkContextSnapshot, SessionOwner, VpnEngine, VpnRequest,
+    };
+
+    #[test]
+    fn replacement_ui_must_attach_its_own_pid_and_preserves_session_ownership() {
+        let owner = SessionOwner::default();
+        owner.start(7, || Ok(())).unwrap();
+        let pid = std::process::id();
+        let ui = Mutex::new(Some(0));
+        let engine = VpnEngine::new();
+        let paths = EnginePaths {
+            app_dir: Default::default(),
+            core: Default::default(),
+            wintun_sources: vec![],
+            cronet_sources: vec![],
+        };
+        let attach = |client_pid| {
+            handle_request(
+                &engine,
+                &paths,
+                &ui,
+                &owner,
+                &Mutex::new(NetworkContextSnapshot::default()),
+                VpnRequest::AttachUi { process_id: pid },
+                client_pid,
+            )
+        };
+        assert!(attach(0).is_err());
+        assert!(!attached_ui_is_alive(&ui, pid));
+        attach(pid).unwrap();
+        assert!(attached_ui_is_alive(&ui, pid));
+        assert!(owner.logoff(7, || Ok(())).unwrap());
+    }
+
+    #[test]
+    fn only_the_owner_logging_off_ends_the_tunnel() {
+        let owner = SessionOwner::default();
+        owner.start(7, || Ok(())).unwrap();
+        assert!(owner.start(9, || Err("failed".into())).is_err());
+        assert!(!owner.logoff(9, || panic!("not the owner")).unwrap());
+        assert!(owner.logoff(7, || Ok(())).unwrap());
+        assert!(!owner.logoff(7, || panic!("already stopped")).unwrap());
+    }
+
+    #[test]
+    fn stale_logoff_does_not_stop_a_new_session() {
+        let owner = SessionOwner::default();
+        owner.start(3, || Ok(())).unwrap();
+        owner.start(4, || Ok(())).unwrap();
+        assert!(!owner.logoff(3, || panic!("stale logoff")).unwrap());
+        assert!(owner.logoff(4, || Ok(())).unwrap());
+    }
 
     #[test]
     fn current_process_is_running() {

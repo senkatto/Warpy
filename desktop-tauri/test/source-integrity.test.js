@@ -249,6 +249,15 @@ test('sleep, unlock and network changes use one bounded service recovery path', 
   assert.match(service, /ServiceControlAccept::SESSION_CHANGE/);
   assert.match(service, /PowerEventParam::ResumeAutomatic/);
   assert.match(service, /SessionChangeReason::SessionUnlock/);
+  assert.match(service, /SessionChangeReason::SessionLogoff/);
+  assert.match(service, /monitor_owner\.logoff\(session,/);
+  const serviceMonitors = service.slice(
+    service.indexOf('let connectivity_monitor ='),
+    service.indexOf('fn handle_request('),
+  );
+  assert.match(serviceMonitors, /monitor_engine\.maintain\(/);
+  assert.match(serviceMonitors, /engine\.handle_connectivity_event\(/);
+  assert.doesNotMatch(serviceMonitors, /attached_ui_is_alive\(/);
   assert.match(service, /NetworkChangeSubscription::register/);
   assert.match(connectivity, /NotifyIpInterfaceChange/);
   assert.match(connectivity, /CancelMibChangeNotify2/);
@@ -259,11 +268,14 @@ test('sleep, unlock and network changes use one bounded service recovery path', 
   assert.notEqual(recoveryStart, -1);
   assert.notEqual(recoveryEnd, -1);
   const connectivityRecovery = engine.slice(recoveryStart, recoveryEnd);
-  assert.match(connectivityRecovery, /self\.verify_tunnel\(true\)\.is_ok\(\)/);
+  assert.match(connectivityRecovery, /let result = self\.probe_tunnel\(true\);/);
+  assert.match(connectivityRecovery, /let healthy = result\.is_ok\(\);/);
+  assert.match(connectivityRecovery, /recovery\.record_health\(healthy\)/);
   assert.match(connectivityRecovery, /self\.request_recovery\(\)/);
+  assert.match(connectivityRecovery, /self\.lifecycle\.lock\(\)/);
   assert.ok(
     connectivityRecovery.indexOf('self.lifecycle.lock()')
-      < connectivityRecovery.indexOf('self.verify_tunnel(true).is_ok()'),
+      < connectivityRecovery.indexOf('self.probe_tunnel(true)'),
   );
 });
 

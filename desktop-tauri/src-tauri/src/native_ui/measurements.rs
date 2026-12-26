@@ -88,7 +88,18 @@ async fn acknowledged_upload(
     response.map_or(Ok(None), |result| result.map_err(|error| error.to_string()))
 }
 
-async fn transfer(sender: &Sender, generation: u64, upload: bool) -> Result<f64, String> {
+#[derive(Clone, Copy)]
+enum Transfer {
+    Download(&'static str),
+    Upload,
+}
+
+async fn transfer(sender: &Sender, generation: u64, direction: Transfer) -> Result<f64, String> {
+    let upload = matches!(direction, Transfer::Upload);
+    let prefix = match direction {
+        Transfer::Upload => "https://speed.cloudflare.com/__up?",
+        Transfer::Download(url) => url,
+    };
     let client = measurement_client().map_err(|e| e.to_string())?;
     let start = Instant::now();
     let measure_at = start + Duration::from_secs(1);
@@ -101,15 +112,7 @@ async fn transfer(sender: &Sender, generation: u64, upload: bool) -> Result<f64,
         workers.spawn(async move {
             let mut upload_size = MIN_UPLOAD_BYTES;
             while Instant::now() < finish_at {
-                let url = format!(
-                    "https://speed.cloudflare.com/{}stream={stream}&run={}",
-                    if upload {
-                        "__up?"
-                    } else {
-                        "__down?bytes=100000000&"
-                    },
-                    super::controller::unix()
-                );
+                let url = format!("{prefix}stream={stream}&run={}", super::controller::unix());
                 if upload {
                     // A locally buffered body may still be in flight when the stage ends.
                     let request_at = Instant::now();
@@ -195,27 +198,33 @@ async fn collect_transfer(
 }
 
 pub(super) async fn speedtest(sender: Sender, generation: u64) {
-    let result = async {
-        sender.send(Message::Event(
-            "native://speed-progress".into(),
-            json!({"generation":generation,"stage":"PING","value":0}),
-        ));
-        let mut samples = Vec::new();
-        for _ in 0..5 {
-            if let Ok(sample) = ping().await {
-                samples.push(sample);
-            }
+    sender.send(Message::Event(
+        "native://speed-progress".into(),
+        json!({"generation":generation,"stage":"PING","value":0}),
+    ));
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        if let Ok(sample) = ping().await {
+            samples.push(sample);
         }
-        let latency = median(&mut samples)
-            .ok_or_else(|| "Too few successful latency measurements".to_string())?;
-        let down = transfer(&sender, generation, false).await?;
-        let up = transfer(&sender, generation, true).await?;
-        Ok::<_, String>([down, up, latency])
     }
-    .await;
+    let latency = median(&mut samples);
+    let mut down = None;
+    for url in [
+        "https://speed.cloudflare.com/__down?bytes=100000000&",
+        "https://proof.ovh.net/files/100Mb.dat?",
+    ] {
+        down = transfer(&sender, generation, Transfer::Download(url))
+            .await
+            .ok();
+        if down.is_some() {
+            break;
+        }
+    }
+    let up = transfer(&sender, generation, Transfer::Upload).await.ok();
     sender.send(Message::Event(
         "native://speed-result".into(),
-        json!({"generation":generation,"result":result}),
+        json!({"generation":generation,"result":[down,up,latency]}),
     ));
 }
 

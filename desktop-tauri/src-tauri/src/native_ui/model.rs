@@ -40,7 +40,7 @@ pub(super) struct Speed {
     pub stage: String,
     pub value: String,
     pub unit: String,
-    pub results: Option<[f64; 3]>,
+    pub results: Option<[Option<f64>; 3]>,
     pub progress: f64,
 }
 pub(super) struct Ui {

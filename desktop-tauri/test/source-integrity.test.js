@@ -471,7 +471,7 @@ test('deleting an inactive profile preserves the active tunnel', async () => {
   assert.match(cleanup, /await startVpn\(\{ preserveActiveProfile: true \}\)/);
 });
 
-test('profile import asks before switching an active tunnel and auto-connects while offline', async () => {
+test('new and duplicate imports both ask before selecting or connecting a profile', async () => {
   const source = await readFile(path.join(projectRoot, 'src/index.js'), 'utf8');
   const start = source.indexOf('async function importProfileText(text)');
   const end = source.indexOf('\nlet loadedProcesses', start);
@@ -479,9 +479,9 @@ test('profile import asks before switching an active tunnel and auto-connects wh
   assert.notEqual(end, -1);
   const profileImport = source.slice(start, end);
 
-  assert.match(profileImport, /await showConfirm\('connectImportedProfile'\)/);
-  assert.match(profileImport, /await selectProfile\(importedIndex/);
-  assert.match(profileImport, /await startVpn\(\{ preserveActiveProfile: true \}\)/);
+  assert.match(profileImport, /await showConfirm\('connectImportedProfile'\)\) \{\s*await selectProfile\(duplicateIndex/);
+  assert.match(profileImport, /await showConfirm\('connectImportedProfile'\)\) \{\s*await selectProfile\(importedIndex/);
+  assert.doesNotMatch(profileImport, /await startVpn\(/);
 });
 
 test('manual profile choice is persisted without hidden automatic switching', async () => {

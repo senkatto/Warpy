@@ -198,7 +198,7 @@ const T = {
     yes: 'Да',
     ok: 'ОК',
     duplicateProfile: 'Этот профиль уже добавлен',
-    connectImportedProfile: 'Подключиться к новому профилю?',
+    connectImportedProfile: 'Подключиться к этому профилю?',
     profileSwitchError: 'Не удалось переключить сервер: ',
     settingsSaveError: 'Не удалось сохранить настройки: ',
     settingsLoadError: 'Не удалось открыть профили. Warpy не будет перезаписывать данные. Перезапустите приложение; если ошибка повторится, сохраните диагностику.',
@@ -349,7 +349,7 @@ const T = {
     yes: 'Yes',
     ok: 'OK',
     duplicateProfile: 'This profile is already added',
-    connectImportedProfile: 'Connect to the new profile?',
+    connectImportedProfile: 'Connect to this profile?',
     profileSwitchError: 'Could not switch server: ',
     settingsSaveError: 'Could not save settings: ',
     settingsLoadError: 'Profiles could not be opened. Warpy will not overwrite the data. Restart the app; if the error persists, save diagnostics.',
@@ -2236,19 +2236,22 @@ async function importProfileText(text) {
   const duplicateIndex = S.profiles.findIndex(
     profile => subscriptionProfileKey(profile) === importedProfileKey,
   );
+  const wasRunning = S.status === 'connected' || S.status === 'connecting';
   if (duplicateIndex >= 0) {
-    if (!await selectProfile(duplicateIndex, { closeProfiles: false })) return;
     hide('overlay-add');
-    showMessage('duplicateProfile');
+    if (wasRunning && duplicateIndex === S.active) {
+      showMessage('duplicateProfile');
+    } else if (await showConfirm('connectImportedProfile')) {
+      await selectProfile(duplicateIndex, { closeProfiles: false });
+    }
     return;
   }
   const previousProfiles = S.profiles;
   const previousActive = S.active;
   const previousPreferredProfileKey = S.preferredProfileKey;
-  const wasRunning = S.status === 'connected' || S.status === 'connecting';
   const importedIndex = S.profiles.length;
   S.profiles = [...S.profiles, p];
-  if (!wasRunning) {
+  if (importedIndex === 0) {
     S.active = importedIndex;
     setPreferredProfile(importedIndex);
   }
@@ -2264,12 +2267,8 @@ async function importProfileText(text) {
   syncUI();
   renderProfiles();
   hide('overlay-add');
-  if (wasRunning) {
-    if (await showConfirm('connectImportedProfile')) {
-      await selectProfile(importedIndex, { closeProfiles: false });
-    }
-  } else {
-    await startVpn({ preserveActiveProfile: true });
+  if (await showConfirm('connectImportedProfile')) {
+    await selectProfile(importedIndex, { closeProfiles: false });
   }
 }
 

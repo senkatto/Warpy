@@ -1470,7 +1470,7 @@ impl Builder<'_> {
                     "#fff",
                 );
                 self.l(
-                    format!("{:.0}", results[i]),
+                    results[i].map_or_else(|| "—".into(), |value| format!("{value:.0}")),
                     r![rx + 36., ry, 48, 35],
                     26,
                     color,

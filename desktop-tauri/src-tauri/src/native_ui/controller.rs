@@ -60,8 +60,7 @@ enum AfterSave {
     Settings(bool),
     Profiles(bool),
     StartAfterProfiles,
-    Import(usize, bool),
-    Duplicate(bool),
+    Import(usize),
     None,
 }
 
@@ -919,21 +918,15 @@ impl Controller {
             {
                 self.speed_task = None;
                 self.ui.speedtest.running = false;
-                if let Some(values) = payload["result"]["Ok"].as_array().filter(|v| v.len() == 3) {
-                    self.ui.speedtest.results = Some([
-                        values[0].as_f64().unwrap_or(0.),
-                        values[1].as_f64().unwrap_or(0.),
-                        values[2].as_f64().unwrap_or(0.),
-                    ]);
+                let values = [0, 1, 2].map(|index| payload["result"][index].as_f64());
+                if values.iter().any(Option::is_some) {
+                    self.ui.speedtest.results = Some(values);
                 } else {
                     self.ui.speedtest.kind = "failed".into();
                     self.ui.speedtest.stage = self.ui.t("speedtestFailed");
                     self.ui.speedtest.value = "—".into();
                     self.ui.speedtest.unit = String::new();
-                    self.log(format!(
-                        "Speed measurement failed: {}",
-                        payload["result"]["Err"]
-                    ));
+                    self.log("Speed measurement failed on all stages".into());
                 }
             }
             _ => {}
@@ -1019,21 +1012,21 @@ impl Controller {
         }
         self.dirty = true;
     }
+    fn validate_restart(settings: &Value) -> Result<(), String> {
+        let profiles = settings["profiles"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let active = settings["active"].as_u64().unwrap_or(0) as usize;
+        let (config, _) = config::runtime(profiles, active, settings, false)?;
+        if settings["killSwitch"] == true {
+            crate::vpn_kill_switch::check_kill_switch_routes(&config.to_string())?;
+        }
+        Ok(())
+    }
     fn stop(&mut self, restart: bool) {
         if restart {
-            let result = config::runtime(
-                self.ui.profiles(),
-                self.ui.active(),
-                &self.ui.settings,
-                false,
-            )
-            .and_then(|(config, _)| {
-                if self.ui.settings["killSwitch"] == true {
-                    crate::vpn_kill_switch::check_kill_switch_routes(&config.to_string())?;
-                }
-                Ok(())
-            });
-            if let Err(error) = result {
+            if let Err(error) = Self::validate_restart(&self.ui.settings) {
                 let message = self.localize_connection_error(error);
                 self.ui.message(message);
                 self.dirty = true;
@@ -1068,6 +1061,19 @@ impl Controller {
         }
         if self.ui.busy.contains("save") {
             return;
+        }
+        // A rejected restart must leave the saved profile and running tunnel in sync.
+        // Removing the final profile stops the tunnel without starting a replacement.
+        let replacing = matches!(after, AfterSave::Profiles(true) | AfterSave::Settings(true))
+            && (self.ui.connected() || self.ui.connecting());
+        if (replacing || matches!(after, AfterSave::StartAfterProfiles))
+            && next["profiles"].as_array().is_some_and(|p| !p.is_empty())
+        {
+            if let Err(error) = Self::validate_restart(&next) {
+                self.ui.message(self.localize_connection_error(error));
+                self.dirty = true;
+                return;
+            }
         }
         self.ui.busy.insert("save".into());
         self.request(
@@ -1105,26 +1111,7 @@ impl Controller {
                     self.start();
                 }
             }
-            AfterSave::Import(index, running) => {
-                self.ui.busy.remove("import");
-                self.ui.hide(Overlay::Add);
-                if running {
-                    self.confirm(
-                        &format!("connect-import:{index}"),
-                        self.ui.t("connectImportedProfile"),
-                    );
-                } else {
-                    self.start();
-                }
-            }
-            AfterSave::Duplicate(restart) => {
-                self.ui.busy.remove("import");
-                self.ui.hide(Overlay::Add);
-                if restart && self.ui.command.as_deref() != Some("stop") {
-                    self.stop(true);
-                }
-                self.ui.message(self.ui.t("duplicateProfile"));
-            }
+            AfterSave::Import(index) => self.offer_imported_profile(index),
             AfterSave::None => {}
         }
         if previous["profiles"] != self.ui.settings["profiles"] {
@@ -1143,10 +1130,16 @@ impl Controller {
             }
             return;
         }
+        self.save_selection(index, AfterSave::Profiles(true));
+    }
+    fn save_selection(&mut self, index: usize, after: AfterSave) {
+        let Some(profile) = self.ui.profiles().get(index) else {
+            return;
+        };
         let mut next = self.ui.settings.clone();
         next["active"] = index.into();
-        next["preferredProfileKey"] = config::profile_key(&self.ui.profiles()[index]).into();
-        self.save(next, AfterSave::Profiles(true));
+        next["preferredProfileKey"] = config::profile_key(profile).into();
+        self.save(next, after);
     }
     fn confirm(&mut self, action: &str, message: String) {
         self.ui.confirming = Some(action.into());
@@ -1165,6 +1158,18 @@ impl Controller {
             self.ui.show(Overlay::Unsaved);
         } else {
             self.ui.hide(Overlay::Settings);
+        }
+    }
+    fn offer_imported_profile(&mut self, index: usize) {
+        self.ui.busy.remove("import");
+        self.ui.hide(Overlay::Add);
+        if index == self.ui.displayed_active() && (self.ui.connected() || self.ui.connecting()) {
+            self.ui.message(self.ui.t("duplicateProfile"));
+        } else {
+            self.confirm(
+                &format!("connect-import:{index}"),
+                self.ui.t("connectImportedProfile"),
+            );
         }
     }
     fn import_text(&mut self, value: &str) {
@@ -1216,23 +1221,17 @@ impl Controller {
             .iter()
             .position(|p| config::profile_key(p) == key)
         {
-            let restart =
-                index != self.ui.active() && (self.ui.connected() || self.ui.connecting());
-            let mut next = self.ui.settings.clone();
-            next["active"] = index.into();
-            next["preferredProfileKey"] = key.into();
-            self.save(next, AfterSave::Duplicate(restart));
+            self.offer_imported_profile(index);
             return;
         }
         let index = self.ui.profiles().len();
-        let running = self.ui.connected() || self.ui.connecting();
         let mut next = self.ui.settings.clone();
         next["profiles"].as_array_mut().unwrap().push(profile);
-        if !running {
+        if index == 0 {
             next["active"] = index.into();
             next["preferredProfileKey"] = key.into();
         }
-        self.save(next, AfterSave::Import(index, running));
+        self.save(next, AfterSave::Import(index));
     }
     fn can_auto_refresh(&self) -> bool {
         !self.preview
@@ -1837,8 +1836,10 @@ impl Controller {
                 } else {
                     self.start();
                 }
-            } else {
+            } else if self.ui.connected() || self.ui.connecting() {
                 self.select_profile(index);
+            } else {
+                self.save_selection(index, AfterSave::StartAfterProfiles);
             }
         } else if action == "restart" {
             self.stop(true);
@@ -2210,6 +2211,95 @@ mod tests {
         assert!(!requests(&c).iter().any(|(_, name, _)| name == "stop_vpn"));
     }
     #[test]
+    fn invalid_tunnel_changes_are_rejected_before_saving_or_stopping() {
+        let mut c = controller();
+        c.apply_snapshot(&json!({"status":"Connected","desiredRunning":true}), false);
+        c.ui.show(Overlay::Settings);
+        c.ui.fields.get_mut("s-apps-mode").unwrap().value = "only".into();
+        let previous = c.ui.settings.clone();
+        c.save_settings();
+        assert_eq!(c.ui.settings, previous);
+        assert_eq!(c.ui.message, c.ui.t("tunnelOnlyAppsEmpty"));
+        assert_eq!(c.ui.field("s-apps-mode").value, "only");
+        assert!(c.ui.open(Overlay::Settings));
+        assert!(!c.ui.busy.contains("save"));
+        assert!(!requests(&c)
+            .iter()
+            .any(|(_, name, _)| matches!(name.as_str(), "save_settings" | "stop_vpn")));
+    }
+
+    const SECOND_LINK: &str = "vless://00000000-0000-4000-8000-000000000002@192.0.2.2:443#TEST2";
+
+    #[test]
+    fn invalid_saved_rules_cannot_replace_or_delete_the_running_profile() {
+        for connected in ["Connected", "Recovering"] {
+            for delete in [false, true] {
+                let mut c = controller();
+                c.ui.settings["profiles"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(config::parse_link(SECOND_LINK).unwrap());
+                c.ui.settings["sitesMode"] = "only".into();
+                c.apply_snapshot(&json!({"status":connected,"desiredRunning":true}), false);
+                let previous = c.ui.settings.clone();
+                if delete {
+                    c.delete_profiles(&[0], None);
+                } else {
+                    c.select_profile(1);
+                }
+                assert_eq!(c.ui.message, c.ui.t("tunnelOnlySitesEmpty"));
+                assert_eq!(c.ui.settings, previous);
+                assert!(!c.ui.busy.contains("save"));
+                assert!(!requests(&c)
+                    .iter()
+                    .any(|(_, name, _)| matches!(name.as_str(), "save_settings" | "stop_vpn")));
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_import_prompts_before_switching_and_cancels_without_saving() {
+        let mut c = controller();
+        c.ui.settings["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .push(config::parse_link(SECOND_LINK).unwrap());
+        c.apply_snapshot(&json!({"status":"Connected","desiredRunning":true}), false);
+        c.ui.busy.insert("import".into());
+        c.import_text(SECOND_LINK);
+        assert_eq!(c.ui.confirming.as_deref(), Some("connect-import:1"));
+        assert!(!c.ui.busy.contains("import"));
+        c.action("btn-confirm-cancel");
+        assert_eq!(c.ui.active(), 0);
+        assert!(!requests(&c)
+            .iter()
+            .any(|(_, name, _)| matches!(name.as_str(), "save_settings" | "stop_vpn")));
+
+        c.import_text(SECOND_LINK);
+        c.confirm_action();
+        complete(&mut c, "save_settings", Ok(Value::Null));
+        assert_eq!(c.ui.active(), 1);
+        assert_eq!(c.ui.command.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn offline_import_does_not_connect_until_confirmed() {
+        let mut c = controller();
+        c.import_text(SECOND_LINK);
+        complete(&mut c, "save_settings", Ok(Value::Null));
+        assert_eq!(c.ui.profiles().len(), 2);
+        assert_eq!(c.ui.confirming.as_deref(), Some("connect-import:1"));
+        assert!(!requests(&c).iter().any(|(_, name, _)| name == "start_vpn"));
+        c.action("btn-confirm-cancel");
+        assert_eq!(c.ui.active(), 0);
+        c.import_text(SECOND_LINK);
+        c.confirm_action();
+        complete(&mut c, "save_settings", Ok(Value::Null));
+        assert_eq!(c.ui.active(), 1);
+        assert!(c.ui.connecting());
+    }
+
+    #[test]
     fn incompatible_restart_keeps_the_current_tunnel_running() {
         let mut c = controller();
         c.apply_snapshot(&json!({"status":"Connected","desiredRunning":true}), false);
@@ -2378,6 +2468,30 @@ mod tests {
         assert!(c.ui.tunneling);
     }
     #[test]
+    fn failed_upload_preserves_download_and_latency_without_inventing_zero() {
+        let mut c = controller();
+        c.ui.show(Overlay::Speed);
+        c.ui.speedtest.running = true;
+        c.event(
+            "native://speed-result",
+            json!({"generation":0,"result":[123.5,null,31]}),
+        );
+        assert_eq!(c.ui.speedtest.results, Some([Some(123.5), None, Some(31.)]));
+        assert!(!c.ui.speedtest.running);
+        assert!(c.scene().unwrap().is_some());
+    }
+    #[test]
+    fn all_failed_measurements_show_an_error() {
+        let mut c = controller();
+        c.ui.speedtest.running = true;
+        c.event(
+            "native://speed-result",
+            json!({"generation":0,"result":[null,null,null]}),
+        );
+        assert_eq!(c.ui.speedtest.kind, "failed");
+        assert!(c.ui.speedtest.results.is_none());
+    }
+    #[test]
     fn hiding_the_window_cancels_measurements_and_stale_results_are_ignored() {
         let mut c = controller();
         c.ui.show(Overlay::Speed);
@@ -2388,7 +2502,7 @@ mod tests {
         assert!(!c.ui.open(Overlay::Speed));
         c.event(
             "native://speed-result",
-            json!({"generation":7,"result":{"Ok":[123,456,31]}}),
+            json!({"generation":7,"result":[123,456,31]}),
         );
         assert!(c.ui.speedtest.results.is_none());
     }

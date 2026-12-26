@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -59,6 +60,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -85,6 +87,8 @@ import kotlin.math.max
 import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ContentPaste
@@ -186,6 +190,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.warpy.app.model.AppSettings
+import com.warpy.app.model.MAX_RESERVE_PROFILES
 import com.warpy.app.model.AppLanguage
 import com.warpy.app.model.Diagnostics
 import com.warpy.app.model.Protocol
@@ -532,7 +537,7 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
             adBlockEnabled = state.settings.adBlockEnabled,
             blockQuic = state.settings.blockQuic,
             bypassLan = state.settings.bypassLan,
-            stabilityModeEnabled = state.settings.stabilityModeEnabled,
+            settings = state.settings,
             cellularRescueEnabled = state.settings.cellularRescueEnabled,
             autoStartOnBoot = state.settings.autoStartOnBoot,
             language = state.settings.language,
@@ -543,6 +548,7 @@ private fun WarpyApp(viewModel: MainViewModel = viewModel()) {
             onBlockQuic = viewModel::setBlockQuic,
             onBypassLan = viewModel::setBypassLan,
             onStabilityMode = viewModel::setStabilityModeEnabled,
+            onReserveProfiles = viewModel::setReserveProfiles,
             onCellularRescue = viewModel::setCellularRescueEnabled,
             onAutoStartOnBoot = viewModel::setAutoStartOnBoot,
             onLanguage = viewModel::setLanguage,
@@ -2845,7 +2851,7 @@ private fun SettingsPage(
     adBlockEnabled: Boolean,
     blockQuic: Boolean,
     bypassLan: Boolean,
-    stabilityModeEnabled: Boolean,
+    settings: AppSettings,
     cellularRescueEnabled: Boolean,
     autoStartOnBoot: Boolean,
     language: AppLanguage,
@@ -2856,6 +2862,7 @@ private fun SettingsPage(
     onBlockQuic: (Boolean) -> Unit,
     onBypassLan: (Boolean) -> Unit,
     onStabilityMode: (Boolean) -> Unit,
+    onReserveProfiles: (List<VpnProfile>) -> Unit,
     onCellularRescue: (Boolean) -> Unit,
     onAutoStartOnBoot: (Boolean) -> Unit,
     onLanguage: (AppLanguage) -> Unit,
@@ -2872,6 +2879,17 @@ private fun SettingsPage(
         onPauseOrDispose { }
     }
     var advancedExpanded by remember { mutableStateOf(false) }
+    var editingReserves by remember(settings.profiles, settings.stabilityModeEnabled) { mutableStateOf(false) }
+    if (editingReserves) {
+        ReserveProfilesDialog(
+            settings,
+            onApply = {
+                editingReserves = false
+                onReserveProfiles(it)
+            },
+            onDismiss = { editingReserves = false },
+        )
+    }
     Scaffold { padding ->
         Column(
             modifier = Modifier
@@ -2909,11 +2927,22 @@ private fun SettingsPage(
                     SettingSwitch(
                         "Стабильное соединение",
                         "Автоматически восстанавливать VPN после сна и смены сети",
-                        stabilityModeEnabled,
+                        settings.stabilityModeEnabled,
                         onStabilityMode,
                         Icons.Default.WifiTethering,
                     )
-                    if (stabilityModeEnabled) {
+                    if (settings.stabilityModeEnabled) {
+                        SettingsItemDivider()
+                        SettingAction(
+                            title = "Резервные профили",
+                            subtitle = if (settings.reserveProfiles.isEmpty()) {
+                                "Выберите серверы на случай обрыва"
+                            } else {
+                                settings.reserveProfiles.joinToString(" → ") { it.displayName().take(24) }
+                            },
+                            icon = Icons.AutoMirrored.Filled.List,
+                            onClick = { editingReserves = true },
+                        )
                         SettingsItemDivider()
                         SettingSwitch(
                             "Мобильный резерв при сбое Wi-Fi",
@@ -3102,6 +3131,60 @@ private fun LanguageSetting(
             confirmButton = {},
         )
     }
+}
+
+@Composable
+private fun ReserveProfilesDialog(
+    settings: AppSettings,
+    onApply: (List<VpnProfile>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var selected by remember(settings.reserveProfiles) { mutableStateOf(settings.reserveProfiles) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Резервные профили") },
+        text = {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 440.dp)) {
+                item {
+                    Text(
+                        if (settings.profiles.isEmpty()) "Сначала добавьте профиль"
+                        else "Сначала Warpy пробует основной профиль и парный Hysteria2 на том же сервере. Затем проверяет резервные профили в порядке выбора. При сохранении VPN может переподключиться.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                items(settings.profiles) { profile ->
+                    val rank = selected.indexOf(profile)
+                    val enabled = rank >= 0 || selected.size < MAX_RESERVE_PROFILES
+                    Row(
+                        modifier = Modifier.fillMaxWidth().toggleable(
+                            value = rank >= 0,
+                            enabled = enabled,
+                            role = Role.Checkbox,
+                            onValueChange = { selected = if (it) selected + profile else selected - profile },
+                        ).padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Checkbox(checked = rank >= 0, onCheckedChange = null, enabled = enabled)
+                        Column(Modifier.weight(1f)) {
+                            Text(profile.displayName(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "${profile.protocol.label()} · ${profile.server}:${profile.port}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        if (rank >= 0) Text("#${rank + 1}", color = SETTINGS_TITLE_GREEN)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onApply(selected) }, enabled = selected != settings.reserveProfiles) {
+                Text(localizedText("Применить") + " (${selected.size}/$MAX_RESERVE_PROFILES)")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
+    )
 }
 
 @Composable

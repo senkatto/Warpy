@@ -20,8 +20,9 @@ import com.warpy.app.model.Diagnostics
 import com.warpy.app.model.SpeedTestState
 import com.warpy.app.model.VpnStatus
 import com.warpy.app.model.VpnProfile
+import com.warpy.app.model.currentReserves
 import com.warpy.app.vpn.SingBoxConfigBuilder
-import com.warpy.app.vpn.protocolPair
+import com.warpy.app.vpn.failoverPlan
 import com.warpy.app.vpn.tunnelSelectionError
 import com.warpy.app.vpn.ProfileProbeService
 import com.warpy.app.vpn.ProfileProbeRequest
@@ -428,8 +429,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val settings = current.settings.removeProfile(index) ?: return
         val uiConnectionActive = current.connectionActive
         val serviceShouldRun = com.warpy.app.vpn.WarpyService.shouldBeRunning(getApplication())
-        val pair = current.settings.protocolPair()
-        val runtimeAction = if (pair != null && index <= maxOf(pair.primary, pair.backup) &&
+        val plan = current.settings.failoverPlan()
+        val runtimeAction = if (plan != null && index <= plan.indices.max() &&
             (uiConnectionActive || serviceShouldRun)
         ) ProfileRemovalRuntimeAction.Restart else profileRemovalRuntimeAction(
             removedIndex = index,
@@ -496,6 +497,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setCellularRescueEnabled(enabled: Boolean) {
         updateSettings(_state.value.settings.copy(cellularRescueEnabled = enabled))
+    }
+
+    fun setReserveProfiles(profiles: List<VpnProfile>) {
+        val settings = _state.value.settings
+        if (!settings.stabilityModeEnabled || profiles == settings.reserveProfiles) return
+        val next = settings.copy(reserveProfiles = profiles)
+        val changed = next.failoverPlan() != settings.failoverPlan()
+        if (!saveProfileChange(next)) return
+        if (changed) {
+            regenerateConfig()
+            scheduleActiveRuntimeRestart()
+        }
     }
 
     fun setAutoStartOnBoot(enabled: Boolean) {
@@ -811,7 +824,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun updateSettings(settings: AppSettings, reportFailure: Boolean = true): Boolean {
         val normalizedSettings = settings.copy(
-            activeProfileIndex = settings.activeProfileIndex.coerceIn(0, settings.profiles.lastIndex.coerceAtLeast(0))
+            activeProfileIndex = settings.activeProfileIndex.coerceIn(0, settings.profiles.lastIndex.coerceAtLeast(0)),
+            reserveProfiles = settings.currentReserves(),
         )
         if (!store.save(normalizedSettings)) {
             if (reportFailure) fail("Не удалось сохранить настройки")
@@ -1021,6 +1035,7 @@ internal fun AppSettings.removeProfile(index: Int): AppSettings? {
     }
     return copy(
         profiles = remainingProfiles,
+        reserveProfiles = reserveProfiles - profiles[index],
         activeProfileIndex = nextActiveIndex,
     )
 }

@@ -86,6 +86,7 @@ data class AppSettings(
     val tunneledApps: Set<String> = emptySet(),
     val siteTunnelMode: AppTunnelMode = AppTunnelMode.Exclude,
     val tunneledSites: Set<String> = emptySet(),
+    val reserveProfiles: List<VpnProfile> = emptyList(),
 ) {
     val profile: VpnProfile?
         get() = profiles.getOrNull(activeProfileIndex)

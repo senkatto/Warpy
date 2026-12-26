@@ -4,6 +4,8 @@ import android.content.SharedPreferences
 import com.warpy.app.model.AppSettings
 import com.warpy.app.model.Protocol
 import com.warpy.app.model.VpnProfile
+import com.warpy.app.model.reserveIndices
+import com.warpy.app.removeProfile
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -16,6 +18,42 @@ class SettingsStoreTest {
     private val serviceStore = SettingsStore(prefs, securePrefs)
     private val profiles = listOf("old", "backup", "new").map { name ->
         VpnProfile(name, Protocol.Vless, "$name.example.com", 443)
+    }
+
+    @Test
+    fun explicitReservesFollowTheConnectionAcrossReorderingAndNeverAdoptAnotherServer() {
+        val settings = AppSettings(profiles = profiles, reserveProfiles = listOf(profiles[2], profiles[0]))
+        assertTrue(uiStore.save(settings))
+        assertEquals(listOf(2, 0), serviceStore.load().reserveIndices())
+        assertFalse(prefs.contains("reserveProfilesJson"))
+        val changed = listOf(profiles[0].copy(name = "Renamed"), profiles[2], profiles[1])
+        assertTrue(uiStore.save(settings.copy(profiles = changed)))
+        assertEquals(listOf(1, 0), serviceStore.load().reserveIndices())
+
+        val replacement = listOf(changed[0].copy(uuid = "other"), changed[1].copy(server = "other.example.com"))
+        assertTrue(uiStore.save(settings.copy(profiles = replacement)))
+        assertTrue(serviceStore.load().reserveProfiles.isEmpty())
+    }
+
+    @Test
+    fun deletingAReserveRemovesItsApprovalEvenIfImportedAgain() {
+        val settings = AppSettings(profiles = profiles, reserveProfiles = profiles.takeLast(2))
+        val reduced = requireNotNull(settings.removeProfile(1))
+        assertEquals(listOf(profiles[2]), reduced.reserveProfiles)
+        assertTrue(uiStore.save(reduced.copy(profiles = profiles)))
+        assertEquals(listOf(2), serviceStore.load().reserveIndices())
+    }
+
+    @Test
+    fun reservesAreOptInOrderedDistinctAndLimited() {
+        val all = List(12) { profiles[0].copy(server = "$it.example.com") }
+        val settings = AppSettings(profiles = all)
+        assertTrue(settings.reserveIndices().isEmpty())
+        assertTrue(uiStore.save(settings.copy(reserveProfiles = listOf(all[11]) + all.reversed())))
+        assertEquals((11 downTo 4).toList(), serviceStore.load().reserveIndices())
+        securePrefs.edit().putString("reserveProfilesJson", "{broken").commit()
+        assertTrue(serviceStore.load().reserveIndices().isEmpty())
+        assertEquals(all, serviceStore.load().profiles)
     }
 
     @Test

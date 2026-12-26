@@ -18,6 +18,7 @@ internal fun AppSettings.tunnelSelectionError(): String? = when {
 }
 
 object SingBoxConfigBuilder {
+    internal const val UNKNOWN_OWNER = "[unattributed]"
     private const val AD_RULE_SET_TAG = "warpy-ads"
     private const val TCP_CONNECT_TIMEOUT = "10s"
     private const val TCP_KEEP_ALIVE = "30s"
@@ -28,12 +29,14 @@ object SingBoxConfigBuilder {
         dynamicMtu: Int = CoreContract.Android.defaultMtu,
         filesDir: String = "",
         localProxy: LocalProxyConfig? = null,
+        appUids: Set<Int> = emptySet(),
     ): String {
         settings.tunnelSelectionError()?.let { throw IllegalArgumentException(it) }
         val inbounds = JSONArray().put(tunInbound(settings, dynamicMtu))
-        val pair = settings.protocolPair()
-        val probes = if (localProxy != null && pair != null) {
-            listOf(pair.primaryTag, pair.backupTag).associateWith(localProxy::forOutbound)
+        val plan = settings.failoverPlan()
+        val indices = plan?.indices ?: listOf(settings.activeProfileIndex)
+        val probes = if (localProxy != null && plan != null) {
+            plan.tags.associateWith(localProxy::forOutbound)
         } else emptyMap()
         localProxy?.let { inbounds.put(localHealthProxyInbound(it, probes.values)) }
 
@@ -41,7 +44,7 @@ object SingBoxConfigBuilder {
         val outboundTags = JSONArray()
         val endpoints = JSONArray()
 
-        for (index in listOfNotNull(settings.activeProfileIndex, pair?.backup)) {
+        for (index in indices) {
             val prof = settings.profiles.getOrNull(index) ?: continue
             val tag = "profile_$index"
             if (prof.protocol == Protocol.WireGuard) {
@@ -71,7 +74,7 @@ object SingBoxConfigBuilder {
             .put("inbounds", inbounds)
             .put("outbounds", outbounds)
             .apply { if (endpoints.length() > 0) put("endpoints", endpoints) }
-            .put("route", route(settings, filesDir, settings.profile, tunneledSites, localProxy, probes))
+            .put("route", route(settings, filesDir, indices, tunneledSites, localProxy, probes, appUids))
             .toString(2)
     }
 
@@ -262,15 +265,36 @@ object SingBoxConfigBuilder {
         )
     }
 
+    private fun JSONArray.enforceAppScope(mode: AppTunnelMode, uids: Set<Int>) {
+        if (mode == AppTunnelMode.All || uids.isEmpty()) return
+        // Android's resolver can send DNS on behalf of applications with a separate UID.
+        // Intercept it locally before the owner guard, even during TUN pre-matching.
+        put(JSONObject().put("inbound", CoreContract.Tags.tun).put("port", 53).put("action", "hijack-dns"))
+        val tun = JSONObject().put("inbound", CoreContract.Tags.tun)
+        val ids = JSONArray(uids.toList())
+        if (mode == AppTunnelMode.Include) {
+            val outside = JSONObject().put("user_id", ids).put("invert", true)
+            put(JSONObject().put("type", "logical").put("mode", "and")
+                .put("rules", JSONArray().put(tun).put(outside)).put("action", "reject"))
+        } else {
+            put(tun.put("user_id", ids).put("action", "reject"))
+            // Android may withhold the owner of a connection outside our VPN scope.
+            put(JSONObject().put("inbound", CoreContract.Tags.tun)
+                .put("package_name", UNKNOWN_OWNER).put("action", "reject"))
+        }
+    }
+
     private fun route(
         settings: AppSettings,
         filesDir: String,
-        activeProfile: VpnProfile?,
+        indices: List<Int>,
         tunneledSites: JSONArray,
         localProxy: LocalProxyConfig?,
         probes: Map<String, LocalProxyConfig>,
+        appUids: Set<Int>,
     ): JSONObject {
         val rules = proxyRules(localProxy, probes)
+        rules.enforceAppScope(settings.appTunnelMode, appUids)
         rules.put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
         rules.put(
             JSONObject()
@@ -304,7 +328,7 @@ object SingBoxConfigBuilder {
         }
         // The sing-box Naive outbound is TCP-only. Reject browser QUIC immediately so
         // clients fall back to HTTP/2 instead of retrying an unsupported UDP path.
-        val blockQuic = settings.blockQuic || activeProfile?.protocol == Protocol.Naive
+        val blockQuic = settings.blockQuic || indices.any { settings.profiles.getOrNull(it)?.protocol == Protocol.Naive }
         if (!CoreContract.Routing.blockQuicOnlyWhenEnabled || blockQuic) {
             rules.put(
                 JSONObject()

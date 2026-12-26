@@ -221,6 +221,11 @@ internal object WarpyLocalization {
             "Android blocked the VPN from starting in the background. Open Warpy and try again",
         "Конфиг пустой." to "The configuration is empty.",
         "Мобильный резерв при сбое Wi-Fi" to "Mobile fallback on Wi-Fi failure",
+        "Резервные профили" to "Backup profiles",
+        "Выберите серверы на случай обрыва" to "Choose servers to use if the connection drops",
+        "Сначала Warpy пробует основной профиль и парный Hysteria2 на том же сервере. Затем проверяет резервные профили в порядке выбора. При сохранении VPN может переподключиться." to
+            "Warpy first tries the primary profile and its paired Hysteria2 profile on the same server. It then checks backups in the order you select them. Saving may reconnect the VPN.",
+        "Применить" to "Apply",
         "Разрешить расход мобильного трафика, если VPN не отвечает даже при сильном сигнале Wi-Fi." to
             "Allow mobile data if the VPN stops responding even with a strong Wi-Fi signal.",
         "Автоматически восстанавливать VPN после сна и смены сети" to

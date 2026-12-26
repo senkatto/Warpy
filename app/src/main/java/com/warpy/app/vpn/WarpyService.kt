@@ -13,6 +13,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager.NameNotFoundException
 import android.net.ConnectivityManager
 import android.net.DnsResolver
+import android.net.InetAddresses
 import android.net.IpPrefix
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -132,7 +133,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
     @Volatile private var localProxyConfig: LocalProxyConfig? = null
     @Volatile private var appTunnelPolicy: AppTunnelPolicy? = null
     @Volatile private var activeOutboundTag: String? = null
-    @Volatile private var protocolPair: ProtocolPair? = null
+    @Volatile private var failoverPlan: FailoverPlan? = null
     @Volatile private var lastProbeFailure: String? = null
     @Volatile private var lastUpstreamIdentity: UpstreamIdentity? = null
     private var stabilityMode = true
@@ -551,7 +552,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
 
             val selected = settings.copy(activeProfileIndex = requestedIndex)
             val startedCore = startCommandServer(selected)
-            protocolPair = selected.protocolPair()
+            failoverPlan = selected.failoverPlan()
             currentCoroutineContext().ensureActive()
             ensureCoreResourceTransactionOpen()
             saveLastConfig(startedCore.config)
@@ -600,7 +601,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             delay(3_000)
         }
 
-        val isValid = if (reason == ValidationReason.Recovery || protocolPair != null) {
+        val isValid = if (reason == ValidationReason.Recovery || failoverPlan != null) {
             probeForRecovery()
         } else runConnectionProbe()
 
@@ -841,7 +842,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
             connectivity.bindProcessToNetwork(null)
         }
         setActiveOutboundTag(null)
-        protocolPair = null
+        failoverPlan = null
         if (removeForeground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
@@ -1035,6 +1036,16 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         dynamicMtu = getOptimalMtu(),
         filesDir = filesDir.absolutePath,
         localProxy = proxyConfig,
+        appUids = buildSet {
+            checkNotNull(appTunnelPolicy).applyTo(packageName) { name, _ ->
+                try {
+                    add(packageManager.getPackageUid(name, 0))
+                    true
+                } catch (_: NameNotFoundException) {
+                    false
+                }
+            }
+        },
     )
 
     private fun createLocalProxyConfig(): LocalProxyConfig {
@@ -1236,23 +1247,28 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         ).isValid
     }
 
-    private suspend fun tryAlternate(generation: Long): Boolean {
-        val pair = protocolPair ?: return false
+    private suspend fun tryAlternate(generation: Long, returnToPreferred: Boolean = false): Boolean {
+        val plan = failoverPlan ?: return false
         val previous = activeOutboundTag ?: return false
-        val target = pair.alternate(previous) ?: return false
         ensureSessionOperationCurrent(generation)
-        if (sessionRuntime?.snapshot()?.preferredProfileTag != pair.primaryTag ||
-            findUpstreamNetwork() == null || !hasActiveVpnTunnel() || !probeOutbound(target)
-        ) return false
-        if (!selectOutboundForSession(generation, target)) return false
-        if (target == pair.backupTag) delay(HYSTERIA_RECOVERY_SETTLE_MS)
-        if (probeForRecovery()) {
-            Log.i(TAG, "Verified automatic outbound switch $previous -> $target")
-            return true
-        }
-        Log.w(TAG, "Automatic outbound validation failed, restoring $previous")
-        check(selectOutboundForSession(generation, previous)) { "Failed to restore VPN outbound" }
-        return false
+        val network = findUpstreamNetwork() ?: return false
+        if (sessionRuntime?.snapshot()?.preferredProfileTag != plan.primaryTag || !hasActiveVpnTunnel()) return false
+        return plan.tryAlternatives(
+            current = previous,
+            returnToPreferred = returnToPreferred,
+            probe = ::probeOutbound,
+            select = { target ->
+                ensureSessionOperationCurrent(generation)
+                (target == previous || (network == findUpstreamNetwork() && hasActiveVpnTunnel())) &&
+                    selectOutboundForSession(generation, target)
+            },
+            verify = { target ->
+                if (profileProtocol(target)?.isUdpBased == true) delay(HYSTERIA_RECOVERY_SETTLE_MS)
+                val healthy = probeForRecovery() && network == findUpstreamNetwork()
+                if (healthy) Log.i(TAG, "Verified automatic outbound switch $previous -> $target")
+                healthy
+            },
+        )
     }
 
     private suspend fun recoverConnectionBounded(
@@ -1270,7 +1286,7 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         updateUpstreamNetwork(currentNetwork)
 
         if (request.returnToPreferred) {
-            if (activeOutboundTag == protocolPair?.backupTag && tryAlternate(generation)) {
+            if (tryAlternate(generation, returnToPreferred = true)) {
                 return completedRecovery(request)
             }
             if (probeForRecovery()) return completedRecovery(request)
@@ -1639,7 +1655,24 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         sourcePort: Int,
         destinationAddress: String?,
         destinationPort: Int,
-    ): ConnectionOwner = throw Exception("connection owner lookup unavailable")
+    ): ConnectionOwner {
+        // Older Android versions use the core's procfs lookup instead.
+        val uid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            sourceAddress != null && destinationAddress != null
+        ) {
+            runCatching {
+                connectivity.getConnectionOwnerUid(
+                    ipProtocol,
+                    InetSocketAddress(InetAddresses.parseNumericAddress(sourceAddress), sourcePort),
+                    InetSocketAddress(InetAddresses.parseNumericAddress(destinationAddress), destinationPort),
+                )
+            }.getOrDefault(android.os.Process.INVALID_UID)
+        } else -1
+        return ConnectionOwner().apply {
+            userId = uid
+            if (uid < 0) androidPackageName = SingBoxConfigBuilder.UNKNOWN_OWNER
+        }
+    }
 
     override fun getInterfaces(): NetworkInterfaceIterator =
         boxNetworkInterfaces(connectivity, connectivity.allNetworks)
@@ -1775,13 +1808,13 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
         tunnelWatchdogJobOwner.launch {
             var consecutiveFailures = 0
             var successfulChecks = 0
-            val pair = protocolPair
+            val plan = failoverPlan
             val primaryChecks = PrimaryRecoveryChecks()
             while (currentCoroutineContext().isActive) {
                 val atRisk = networkMonitor?.currentState()?.wifiAtRisk == true
                 val interactive = powerManager.isInteractive
                 val interval = tunnelWatchdogIntervalMillis(interactive, consecutiveFailures, atRisk, successfulChecks)
-                delay(if (pair == null) interval else minOf(interval, if (interactive) 20_000L else 60_000L))
+                delay(if (plan == null) interval else minOf(interval, if (interactive) 20_000L else 60_000L))
                 if (serviceDestroyed ||
                     !loadShouldBeRunning() ||
                     vpnState != VpnState.Connected ||
@@ -1804,16 +1837,16 @@ class WarpyService : VpnService(), PlatformInterface, CommandServerHandler {
                 if (isValid) {
                     successfulChecks++
                     consecutiveFailures = 0
-                    if (pair != null && snapshot.runtimeProfileTag == pair.backupTag &&
-                        snapshot.preferredProfileTag == pair.primaryTag &&
-                        primaryChecks.record(!atRisk && probeOutbound(pair.primaryTag))
+                    if (plan != null && snapshot.runtimeProfileTag != plan.primaryTag &&
+                        snapshot.preferredProfileTag == plan.primaryTag &&
+                        primaryChecks.record(!atRisk && probeOutbound(plan.primaryTag))
                     ) {
                         runtime.dispatch(
                             VpnSessionEvent.RecoveryRequested(
                                 snapshot.generation,
                                 observedConnectedAt = snapshot.connectedAtElapsedMillis,
                                 request = RecoveryRequest(
-                                    reason = "vless-restored",
+                                    reason = "primary-restored",
                                     probeBeforeRefresh = false,
                                     resetConnectionsOnSuccess = false,
                                     returnToPreferred = true,

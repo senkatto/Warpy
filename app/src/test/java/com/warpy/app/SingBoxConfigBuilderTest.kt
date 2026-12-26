@@ -16,6 +16,37 @@ import kotlin.test.assertTrue
 import org.json.JSONObject
 
 class SingBoxConfigBuilderTest {
+    @Test
+    fun `owner guard rejects excluded or unknown TUN clients before any site or LAN exception`() {
+        val settings = AppSettings(profiles = listOf(profile), appTunnelMode = AppTunnelMode.Exclude,
+            tunneledApps = setOf("org.other"), tunneledSites = setOf("example.net"))
+        val root = JSONObject(SingBoxConfigBuilder.build(settings, appUids = setOf(10201)))
+        val rules = root.getJSONObject("route").getJSONArray("rules")
+        val dns = rules.getJSONObject(0)
+        assertEquals(53, dns.getInt("port"))
+        assertEquals("hijack-dns", dns.getString("action"))
+        val guard = rules.getJSONObject(1)
+        assertEquals("reject", guard.getString("action"))
+        assertEquals("tun-in", guard.getString("inbound"))
+        assertEquals(10201, guard.getJSONArray("user_id").getInt(0))
+        assertEquals("reject", rules.getJSONObject(2).getString("action"))
+        assertTrue(rules.getJSONObject(2).has("package_name"))
+    }
+
+    @Test
+    fun `only selected applications and Warpy may access TUN in include mode`() {
+        val settings = AppSettings(profiles = listOf(profile), appTunnelMode = AppTunnelMode.Include,
+            tunneledApps = setOf("org.browser"))
+        val root = JSONObject(SingBoxConfigBuilder.build(settings, appUids = setOf(10201, 10202)))
+        val guard = root.getJSONObject("route").getJSONArray("rules").getJSONObject(1)
+        assertEquals("reject", guard.getString("action"))
+        assertEquals("and", guard.getString("mode"))
+        val clauses = guard.getJSONArray("rules")
+        assertEquals("tun-in", clauses.getJSONObject(0).getString("inbound"))
+        assertTrue(clauses.getJSONObject(1).getBoolean("invert"))
+        assertEquals("[10201,10202]", clauses.getJSONObject(1).getJSONArray("user_id").toString())
+    }
+
     private val profile = VpnProfile(
         name = "test",
         protocol = Protocol.Hysteria2,

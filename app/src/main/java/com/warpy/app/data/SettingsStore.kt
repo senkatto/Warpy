@@ -11,6 +11,7 @@ import com.warpy.app.model.AppLanguage
 import com.warpy.app.model.AppTunnelMode
 import com.warpy.app.model.Protocol
 import com.warpy.app.model.VpnProfile
+import com.warpy.app.model.currentReserves
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -27,6 +28,7 @@ private const val PROFILES_SCHEMA_VERSION_KEY = "profilesSchemaVersion"
 private const val PROFILES_SCHEMA_VERSION = 6
 private const val PROFILES_JSON_KEY = "profilesJson"
 private const val PROFILES_JSON_BACKUP_KEY = "profilesJsonBackup"
+private const val RESERVE_PROFILES_KEY = "reserveProfilesJson"
 
 internal enum class ProfilesSnapshotSource {
     Primary,
@@ -183,8 +185,11 @@ class SettingsStore internal constructor(
         val activeIndex = prefs.getInt("activeProfileIndex", 0).coerceIn(0, profiles.lastIndex.coerceAtLeast(0))
         val blockQuicConfigured = prefs.getBoolean("blockQuicUserConfigured", false)
 
+        val approved = secureStore.getString(RESERVE_PROFILES_KEY, null)
+            ?.let { parseProfilesJson(it).getOrNull() }.orEmpty()
         return AppSettings(
             profiles = profiles,
+            reserveProfiles = AppSettings(profiles = profiles, reserveProfiles = approved).currentReserves(),
             activeProfileIndex = activeIndex,
             adBlockEnabled = prefs.getBoolean("adBlockEnabled", true),
             blockQuic = if (blockQuicConfigured) prefs.getBoolean("blockQuic", false) else false,
@@ -208,7 +213,7 @@ class SettingsStore internal constructor(
     internal fun cellularRescueEnabled() = prefs.getBoolean("cellularRescueEnabled", false)
 
     fun save(settings: AppSettings): Boolean = synchronized(settingsLock) {
-        if (!writeProfiles(settings.profiles)) return false
+        if (!writeProfilesJson(serializeProfilesJson(settings.profiles), reserves = settings.currentReserves())) return false
 
         return prefs.commitChanges {
             putInt(PROFILES_SCHEMA_VERSION_KEY, PROFILES_SCHEMA_VERSION)
@@ -294,6 +299,7 @@ class SettingsStore internal constructor(
     private fun writeProfilesJson(
         json: String,
         previousPrimary: String? = secureStore.getString(PROFILES_JSON_KEY, null),
+        reserves: List<VpnProfile>? = null,
     ): Boolean {
         if (parseProfilesJson(json).isFailure) return false
         return secureStore.commitChanges {
@@ -304,6 +310,10 @@ class SettingsStore internal constructor(
                 putString(PROFILES_JSON_BACKUP_KEY, previousPrimary)
             }
             putString(PROFILES_JSON_KEY, json)
+            if (reserves != null) {
+                if (reserves.isEmpty()) remove(RESERVE_PROFILES_KEY)
+                else putString(RESERVE_PROFILES_KEY, serializeProfilesJson(reserves))
+            }
         }
     }
 
